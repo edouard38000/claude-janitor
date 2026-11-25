@@ -1,0 +1,278 @@
+//! Guard table tests. Every fixture lives in a `tempfile` dir that stands in
+//! for the home directory; nothing touches the real home or caches.
+
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+
+use claude_janitor::guard::{Guard, Refusal};
+
+struct Fixture {
+    _tmp: tempfile::TempDir,
+    home: PathBuf,
+    guard: Guard,
+}
+
+const UID: u32 = 501;
+
+fn fixture() -> Fixture {
+    let tmp = tempfile::tempdir().unwrap();
+    // Canonicalise: on macOS tempdirs live under /var -> /private/var.
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    for d in [
+        ".cache/uv/archive-v0/abc",
+        ".npm/_cacache",
+        "Library/Caches/pip/http-v2/a",
+        "Movies",
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Pictures",
+        "Music",
+        "Library/Mobile Documents/com~apple~CloudDocs",
+        ".claude/projects/p1",
+        "code/repo/.git",
+        "elsewhere",
+    ] {
+        fs::create_dir_all(home.join(d)).unwrap();
+    }
+    fs::create_dir_all(base.join("tmp/claude-501/proj/sess")).unwrap();
+    let guard = Guard::builtin(&home, &base.join("tmp"), UID);
+    Fixture {
+        _tmp: tmp,
+        home,
+        guard,
+    }
+}
+
+fn touch(p: &Path) {
+    fs::create_dir_all(p.parent().unwrap()).unwrap();
+    fs::write(p, b"x").unwrap();
+}
+
+#[derive(Debug)]
+enum Want {
+    Accept,
+    Denylisted,
+    Outside,
+    Escape,
+    Root,
+    Git,
+    ParentComponent,
+    NotAbsolute,
+}
+
+fn assert_case(guard: &Guard, path: &Path, want: Want) {
+    let got = guard.check(path);
+    let ok = match (&want, &got) {
+        (Want::Accept, Ok(_)) => true,
+        (Want::Denylisted, Err(Refusal::Denylisted(_))) => true,
+        (Want::Outside, Err(Refusal::OutsideAllowlist)) => true,
+        (Want::Escape, Err(Refusal::SymlinkEscape(_))) => true,
+        (Want::Root, Err(Refusal::AllowRoot)) => true,
+        (Want::Git, Err(Refusal::ContainsGit(_))) => true,
+        (Want::ParentComponent, Err(Refusal::ParentComponent)) => true,
+        (Want::NotAbsolute, Err(Refusal::NotAbsolute)) => true,
+        _ => false,
+    };
+    assert!(ok, "{}: wanted {want:?}, got {got:?}", path.display());
+}
+
+#[test]
+fn denylisted_paths_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let cases = [
+        "Movies",
+        "Documents",
+        "Desktop",
+        "Downloads",
+        "Pictures",
+        "Music",
+        "Library/Mobile Documents",
+        "Library/Mobile Documents/com~apple~CloudDocs",
+        ".claude/projects",
+        ".claude/projects/p1",
+    ];
+    for c in cases {
+        assert_case(&f.guard, &h.join(c), Want::Denylisted);
+    }
+    // A file inside a denylisted dir.
+    let film = h.join("Movies/film.mov");
+    touch(&film);
+    assert_case(&f.guard, &film, Want::Denylisted);
+}
+
+#[test]
+fn paths_outside_the_allowlist_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    touch(&h.join("elsewhere/file"));
+    touch(&h.join(".cache/other-tool/blob"));
+    for p in [
+        h.clone(),
+        h.join("elsewhere"),
+        h.join("elsewhere/file"),
+        h.join(".cache"),
+        h.join(".cache/other-tool/blob"),
+        h.join("Library/Caches"),
+        PathBuf::from("/"),
+    ] {
+        assert_case(&f.guard, &p, Want::Outside);
+    }
+}
+
+#[test]
+fn the_allow_roots_themselves_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    for p in [
+        h.join(".cache/uv"),
+        h.join(".npm"),
+        h.join("Library/Caches/pip"),
+    ] {
+        assert_case(&f.guard, &p, Want::Root);
+    }
+}
+
+#[test]
+fn symlink_escapes_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let secret = h.join("elsewhere/secret");
+    touch(&secret);
+    let doc = h.join("Documents/thesis.pdf");
+    touch(&doc);
+
+    // Leaf symlink inside an allow root pointing out of it.
+    let leaf = h.join("Library/Caches/pip/http-v2/a/link");
+    symlink(&secret, &leaf).unwrap();
+    // Leaf symlink pointing at a denylisted file.
+    let leaf_doc = h.join("Library/Caches/pip/http-v2/a/doc-link");
+    symlink(&doc, &leaf_doc).unwrap();
+    // Parent directory symlinked out of the root.
+    let dir_link = h.join(".cache/uv/archive-v0/escape");
+    symlink(h.join("elsewhere"), &dir_link).unwrap();
+    // Symlinked directory pointing into Documents.
+    let docs_link = h.join(".npm/_cacache/docs");
+    symlink(h.join("Documents"), &docs_link).unwrap();
+
+    assert_case(&f.guard, &leaf, Want::Escape);
+    assert_case(&f.guard, &leaf_doc, Want::Escape);
+    assert_case(&f.guard, &dir_link, Want::Escape);
+    assert_case(&f.guard, &dir_link.join("secret"), Want::Escape);
+    assert_case(&f.guard, &docs_link, Want::Escape);
+    assert_case(&f.guard, &docs_link.join("thesis.pdf"), Want::Escape);
+}
+
+#[test]
+fn parent_components_and_relative_paths_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    assert_case(
+        &f.guard,
+        &h.join(".cache/uv/../../Documents"),
+        Want::ParentComponent,
+    );
+    assert_case(&f.guard, Path::new(".cache/uv/x"), Want::NotAbsolute);
+}
+
+#[test]
+fn git_working_trees_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    // A cache dir containing .git deep inside.
+    let deep = h.join(".cache/uv/archive-v0/withgit");
+    fs::create_dir_all(deep.join("pkg/src/.git")).unwrap();
+    touch(&deep.join("pkg/src/main.py"));
+    // A dir whose ancestor (below the root) holds .git.
+    let anc = h.join(".cache/uv/archive-v0/clone");
+    fs::create_dir_all(anc.join(".git")).unwrap();
+    touch(&anc.join("sub/file.py"));
+    // `.git` as a file (worktrees and submodules use a .git file).
+    let gitfile = h.join(".npm/_cacache/wt");
+    touch(&gitfile.join(".git"));
+
+    assert_case(&f.guard, &deep, Want::Git);
+    assert_case(&f.guard, &anc, Want::Git);
+    assert_case(&f.guard, &anc.join("sub"), Want::Git);
+    assert_case(&f.guard, &anc.join("sub/file.py"), Want::Git);
+    assert_case(&f.guard, &anc.join(".git"), Want::Git);
+    assert_case(&f.guard, &gitfile, Want::Git);
+    // A real git repo outside every root is outside first.
+    assert_case(&f.guard, &h.join("code/repo"), Want::Outside);
+}
+
+#[test]
+fn allowlisted_cache_entries_are_accepted() {
+    let f = fixture();
+    let h = &f.home;
+    let pip_file = h.join("Library/Caches/pip/http-v2/a/b/blob");
+    touch(&pip_file);
+    let uv_dir = h.join(".cache/uv/archive-v0/abc");
+    touch(&uv_dir.join("lib.py"));
+    let npm_file = h.join(".npm/_cacache/content-v2/sha512/aa");
+    touch(&npm_file);
+    let scratch = h.parent().unwrap().join("tmp/claude-501/proj/sess");
+    touch(&scratch.join("notes.md"));
+    // A symlink inside a root that points inside the same root is fine.
+    let inner = h.join(".cache/uv/archive-v0/inner-link");
+    symlink(&uv_dir, &inner).unwrap();
+
+    for p in [&pip_file, &uv_dir, &npm_file, &scratch, &inner] {
+        assert_case(&f.guard, p, Want::Accept);
+    }
+    // The resolved path is returned.
+    assert_eq!(f.guard.check(&pip_file).unwrap(), pip_file);
+}
+
+#[test]
+fn scratch_root_of_another_uid_is_outside() {
+    let f = fixture();
+    let other = f.home.parent().unwrap().join("tmp/claude-502/proj");
+    fs::create_dir_all(&other).unwrap();
+    assert_case(&f.guard, &other, Want::Outside);
+}
+
+#[test]
+fn config_can_only_narrow() {
+    let f = fixture();
+    let h = &f.home;
+    let pip_file = h.join("Library/Caches/pip/http-v2/a/blob");
+    touch(&pip_file);
+    let uv_file = h.join(".cache/uv/archive-v0/abc/x");
+    touch(&uv_file);
+    let elsewhere = h.join("elsewhere/file");
+    touch(&elsewhere);
+
+    // Narrow to pip only; an attempt to widen to ~/elsewhere is dropped.
+    let narrowed = f.guard.clone().narrowed(
+        Some(&[h.join("Library/Caches/pip"), h.join("elsewhere")]),
+        &[],
+    );
+    assert_case(&narrowed, &pip_file, Want::Accept);
+    assert_case(&narrowed, &uv_file, Want::Outside);
+    assert_case(&narrowed, &elsewhere, Want::Outside);
+
+    // A narrower root inside a built-in root is kept as given.
+    let sub = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join(".cache/uv/archive-v0")]), &[]);
+    assert_case(&sub, &uv_file, Want::Accept);
+    assert_case(&sub, &pip_file, Want::Outside);
+
+    // An empty allow list means nothing is deletable.
+    let none = f.guard.clone().narrowed(Some(&[]), &[]);
+    assert!(none.allow_roots().is_empty());
+    assert_case(&none, &pip_file, Want::Outside);
+
+    // Extra deny entries are honoured.
+    let denied = f
+        .guard
+        .clone()
+        .narrowed(None, &[h.join(".cache/uv/archive-v0")]);
+    assert_case(&denied, &uv_file, Want::Denylisted);
+    assert_case(&denied, &pip_file, Want::Accept);
+}

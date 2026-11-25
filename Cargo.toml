@@ -1,0 +1,20 @@
+[package]
+name = "claude-janitor"
+version = "0.1.0"
+edition = "2021"
+description = "Capped, always-on disk janitor for regenerable files Claude sessions leave behind"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+clap = { version = "4", features = ["derive"] }
+rustix = { version = "1", features = ["fs", "process"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "0.9"
+
+[dev-dependencies]
+tempfile = "3"
