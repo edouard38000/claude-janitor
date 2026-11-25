@@ -169,23 +169,32 @@ impl Runner<'_> {
                     // Nothing is applied: the plan is logged with path
                     // estimates, and free space is projected from them.
                     let est = action.estimate.unwrap_or(0);
-                    ar.bytes = est;
-                    ar.outcome = "dry-run".into();
-                    if action.estimate.is_none() {
-                        ar.detail = Some("size unknown until run".into());
+                    let refusal = match &action.kind {
+                        ActionKind::Path(p) => self.guard.check(p).err(),
+                        ActionKind::Command(_) => None,
+                    };
+                    if let Some(r) = refusal {
+                        // Show what the real Run would refuse as refused.
+                        ar.outcome = "refused".into();
+                        ar.detail = Some(r.to_string());
+                    } else {
+                        ar.bytes = est;
+                        ar.outcome = "dry-run".into();
+                        if action.estimate.is_none() {
+                            ar.detail = Some("size unknown until run".into());
+                        }
+                        free = free.saturating_add(est);
                     }
-                    free = free.saturating_add(est);
                 } else {
                     let before = self.probe.free_bytes().unwrap_or(free);
                     let result = bucket.apply(&action, &ctx);
                     let after = self.probe.free_bytes().unwrap_or(before);
                     let delta = signed_delta(before, after);
-                    ar.bytes = match (&action.kind, &result.outcome) {
-                        (ActionKind::Command(_), crate::bucket::Outcome::Freed) => {
-                            after.saturating_sub(before)
-                        }
-                        (ActionKind::Command(_), _) => 0,
-                        (ActionKind::Path(_), _) => result.bytes.unwrap_or(0),
+                    ar.bytes = match &action.kind {
+                        // Whatever the outcome: a command killed at its
+                        // timeout may still have freed a lot.
+                        ActionKind::Command(_) => after.saturating_sub(before),
+                        ActionKind::Path(_) => result.bytes.unwrap_or(0),
                     };
                     ar.free_delta = Some(delta);
                     ar.outcome = result.outcome.label().into();

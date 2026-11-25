@@ -51,6 +51,8 @@ enum Behaviour {
     Exits(i32, &'static str),
     InUse,
     NotFound,
+    /// Killed at its timeout after freeing this much.
+    TimesOutAfterFreeing(u64),
 }
 
 struct FakeCommands {
@@ -89,6 +91,14 @@ impl CommandRunner for FakeCommands {
                 ..Default::default()
             }),
             Behaviour::NotFound => Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
+            Behaviour::TimesOutAfterFreeing(n) => {
+                self.disk.0.set(self.disk.0.get() + n);
+                Ok(CmdOutput {
+                    status: None,
+                    timed_out: true,
+                    ..Default::default()
+                })
+            }
         }
     }
 }
@@ -477,4 +487,31 @@ fn report_shows_the_last_runs() {
     let r: RunRecord = serde_json::from_str(&last_one[0]).unwrap();
     assert_eq!(r.stop_reason, ABOVE_FLOOR);
     assert!(w.home.exists());
+}
+
+#[test]
+fn a_command_killed_at_its_timeout_still_counts_toward_the_cap() {
+    let mut w = World::new(gb(10.0));
+    w.behaviour
+        .insert("uv".into(), Behaviour::TimesOutAfterFreeing(gb(30.0)));
+    let old = w.pip_file("http-v2/a/old", 64, 90);
+    let (rec, calls) = w.run(false);
+    assert_eq!(calls, vec!["uv cache prune"]);
+    assert_eq!(rec.actions[0].outcome, "failed");
+    assert_eq!(rec.actions[0].bytes, gb(30.0));
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+    assert!(exists(&old));
+}
+
+#[test]
+fn dry_run_shows_what_the_guard_would_refuse() {
+    let w = World::new(gb(10.0));
+    let repo = w.pip.join("http-v2/repo");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    let inside = w.pip_file("http-v2/repo/file", 64, 90);
+    let (rec, calls) = w.run(true);
+    assert!(calls.is_empty());
+    let o = outcomes(&rec);
+    assert!(o.contains(&("file".into(), "refused".into())), "{o:?}");
+    assert!(exists(&inside));
 }

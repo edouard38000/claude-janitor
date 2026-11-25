@@ -13,7 +13,9 @@ struct Fixture {
     guard: Guard,
 }
 
-const UID: u32 = 501;
+fn uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
 
 fn fixture() -> Fixture {
     let tmp = tempfile::tempdir().unwrap();
@@ -37,8 +39,8 @@ fn fixture() -> Fixture {
     ] {
         fs::create_dir_all(home.join(d)).unwrap();
     }
-    fs::create_dir_all(base.join("tmp/claude-501/proj/sess")).unwrap();
-    let guard = Guard::builtin(&home, &base.join("tmp"), UID);
+    fs::create_dir_all(base.join(format!("tmp/claude-{}/proj/sess", uid()))).unwrap();
+    let guard = Guard::builtin(&home, &base.join("tmp"), uid());
     Fixture {
         _tmp: tmp,
         home,
@@ -214,7 +216,10 @@ fn allowlisted_cache_entries_are_accepted() {
     touch(&uv_dir.join("lib.py"));
     let npm_file = h.join(".npm/_cacache/content-v2/sha512/aa");
     touch(&npm_file);
-    let scratch = h.parent().unwrap().join("tmp/claude-501/proj/sess");
+    let scratch = h
+        .parent()
+        .unwrap()
+        .join(format!("tmp/claude-{}/proj/sess", uid()));
     touch(&scratch.join("notes.md"));
     // A symlink inside a root that points inside the same root is fine.
     let inner = h.join(".cache/uv/archive-v0/inner-link");
@@ -230,7 +235,11 @@ fn allowlisted_cache_entries_are_accepted() {
 #[test]
 fn scratch_root_of_another_uid_is_outside() {
     let f = fixture();
-    let other = f.home.parent().unwrap().join("tmp/claude-502/proj");
+    let other = f
+        .home
+        .parent()
+        .unwrap()
+        .join(format!("tmp/claude-{}/proj", uid() + 1));
     fs::create_dir_all(&other).unwrap();
     assert_case(&f.guard, &other, Want::Outside);
 }
@@ -287,8 +296,14 @@ fn remove_never_follows_symlinks_and_counts_allocated_bytes() {
     fs::write(dir.join("big.bin"), vec![1u8; 256 * 1024]).unwrap();
     fs::create_dir_all(dir.join("sub")).unwrap();
     fs::write(dir.join("sub/more.bin"), vec![2u8; 64 * 1024]).unwrap();
-    // A symlink inside the tree pointing at a file inside the same root.
+    // A symlink inside the tree pointing at a file inside the same root, and
+    // symlinks pointing out of the root (a file and a whole directory).
     symlink(dir.join("big.bin"), dir.join("sub/alias")).unwrap();
+    symlink(&outside, dir.join("sub/out-file")).unwrap();
+    symlink(h.join("elsewhere"), dir.join("out-dir")).unwrap();
+    symlink(h.join("Documents"), dir.join("sub/docs")).unwrap();
+    let doc_kept = h.join("Documents/kept.txt");
+    touch(&doc_kept);
 
     let expected = f.guard.size_on_disk(&dir).unwrap();
     assert!(expected >= 256 * 1024, "allocated size {expected}");
@@ -296,6 +311,8 @@ fn remove_never_follows_symlinks_and_counts_allocated_bytes() {
     assert_eq!(freed, expected);
     assert!(!dir.exists());
     assert_eq!(fs::read(&outside).unwrap().len(), 128 * 1024);
+    assert!(h.join("elsewhere").is_dir());
+    assert!(doc_kept.exists());
 
     // Refused paths are left in place.
     let doc = h.join("Documents/thesis.pdf");
@@ -315,4 +332,91 @@ fn removing_a_symlink_removes_only_the_link() {
     f.guard.remove(&link).unwrap();
     assert!(fs::symlink_metadata(&link).is_err());
     assert!(target.exists());
+}
+
+#[test]
+fn hard_links_count_zero_bytes() {
+    let f = fixture();
+    let h = &f.home;
+    let a = h.join(".cache/uv/archive-v0/abc/a.bin");
+    fs::write(&a, vec![1u8; 64 * 1024]).unwrap();
+    let b = h.join(".cache/uv/archive-v0/abc/b.bin");
+    fs::hard_link(&a, &b).unwrap();
+    assert_eq!(f.guard.remove(&b).unwrap(), 0);
+    assert!(a.exists());
+    assert!(f.guard.remove(&a).unwrap() >= 64 * 1024);
+}
+
+/// Makes symlinks in a fixture, given (home, base).
+type LinkFn = dyn Fn(&Path, &Path);
+
+/// Build a Guard whose roots are symlinks to dangerous places.
+fn guard_with_symlinked_roots(link: impl Fn(&Path, &Path)) -> (tempfile::TempDir, PathBuf, Guard) {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path().canonicalize().unwrap();
+    let home = base.join("home");
+    fs::create_dir_all(home.join("Documents")).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::create_dir_all(base.join("tmp")).unwrap();
+    link(&home, &base);
+    let guard = Guard::builtin(&home, &base.join("tmp"), uid());
+    (tmp, home, guard)
+}
+
+#[test]
+fn a_root_symlinked_to_home_or_the_denylist_is_dropped() {
+    let cases: Vec<Box<LinkFn>> = vec![
+        // Scratch root pre-created in a world-writable dir as a link to ~.
+        Box::new(|home, base| symlink(home, base.join(format!("tmp/claude-{}", uid()))).unwrap()),
+        // ~/.cache/uv linked to ~.
+        Box::new(|home, _| {
+            fs::create_dir_all(home.join(".cache")).unwrap();
+            symlink(home, home.join(".cache/uv")).unwrap()
+        }),
+        // ~/Library/Caches/pip linked to the parent of ~ (like /Users).
+        Box::new(|home, base| {
+            fs::create_dir_all(home.join("Library/Caches")).unwrap();
+            symlink(base, home.join("Library/Caches/pip")).unwrap()
+        }),
+        // ~/.npm/_cacache linked into ~/Documents.
+        Box::new(|home, _| {
+            fs::create_dir_all(home.join(".npm")).unwrap();
+            symlink(home.join("Documents"), home.join(".npm/_cacache")).unwrap()
+        }),
+    ];
+    for (i, link) in cases.into_iter().enumerate() {
+        let (_tmp, home, guard) = guard_with_symlinked_roots(link);
+        let key = home.join(".ssh/id_ed25519");
+        touch(&key);
+        let doc = home.join("Documents/thesis.pdf");
+        touch(&doc);
+        for r in guard.allow_roots() {
+            assert!(
+                !home.starts_with(r) && !r.starts_with(home.join("Documents")),
+                "case {i}: unsafe root {}",
+                r.display()
+            );
+        }
+        assert!(guard.check(&key).is_err(), "case {i}: ssh key accepted");
+        assert!(guard.check(&doc).is_err(), "case {i}: document accepted");
+    }
+}
+
+#[test]
+fn a_scratch_root_that_is_a_file_is_dropped() {
+    let (_tmp, home, guard) = guard_with_symlinked_roots(|_, base| {
+        fs::write(base.join(format!("tmp/claude-{}", uid())), b"x").unwrap()
+    });
+    let scratch = home.parent().unwrap().join(format!("tmp/claude-{}", uid()));
+    assert!(!guard.allow_roots().iter().any(|r| r == &scratch));
+}
+
+#[test]
+fn narrowing_to_home_or_root_is_dropped() {
+    let f = fixture();
+    let narrowed = f
+        .guard
+        .clone()
+        .narrowed(Some(&[PathBuf::from("/"), f.home.clone()]), &[]);
+    assert!(narrowed.allow_roots().is_empty());
 }

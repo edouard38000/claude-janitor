@@ -30,7 +30,7 @@ In this order:
 - `npm cache verify`: garbage-collects unreferenced content.
 - pip cache files (`~/Library/Caches/pip`) older than `pip_max_age_days`, oldest first, each deleted through the Guard.
 
-A command counts as one unit: it is measured by the change in free space, and if it takes the Run past the Per-run cap the Run ends there. A pip file that would take the Run past the cap is not deleted, and the Run ends. A failing command or a refused path is logged and the Run carries on.
+A command counts as one unit: it is measured by the change in free space whatever its outcome (a command killed at its timeout may still have freed space), and if it takes the Run past the Per-run cap the Run ends there. A pip file that would take the Run past the cap is not deleted, and the Run ends. A failing command or a refused path is logged and the Run carries on.
 
 ### The Guard
 
@@ -40,6 +40,8 @@ Every path deletion goes through the Guard, which refuses:
 - anything outside the allowlisted roots `~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip` and `/private/tmp/claude-<uid>`, and those roots themselves;
 - paths that leave their root through a symlink (parent directories are canonicalised first; removal never follows symlinks);
 - any directory that contains `.git` at any depth, or that sits inside one that does.
+
+A root that is, or resolves through a symlink to, `/`, the home dir or an ancestor of it, or a denylisted dir (or an ancestor of one) is dropped. The scratch root must be a real directory owned by the user. Removal goes through directory file descriptors opened with `O_NOFOLLOW`, so a directory swapped for a symlink mid-removal can't redirect it, and it never crosses into another filesystem. Bytes are counted as allocated blocks; a file with other hard links counts 0.
 
 These lists are compiled in. The config can only narrow them.
 

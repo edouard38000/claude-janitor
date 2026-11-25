@@ -89,12 +89,39 @@ impl CommandRunner for SystemRunner {
             })
         };
 
+        let pid = rustix::process::Pid::from_child(&child);
+        // Kill the command's whole process group, so background children
+        // can't keep the pipes (and the reader threads) open.
+        let kill_group = || {
+            let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+        };
         let start = Instant::now();
         let mut out = CmdOutput::default();
         loop {
-            if let Some(status) = child.try_wait()? {
-                out.status = status.code();
-                break;
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    out.status = status.code();
+                    // Readers still open shortly after the exit mean a
+                    // leftover child holds the pipes (its group, and so the
+                    // pgid, is still alive): kill it rather than hang the Run.
+                    let grace = Instant::now();
+                    while !(stdout_t.is_finished() && stderr_t.is_finished())
+                        && grace.elapsed() < Duration::from_secs(2)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    if !(stdout_t.is_finished() && stderr_t.is_finished()) {
+                        kill_group();
+                    }
+                    break;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    kill_group();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
             }
             let so_far =
                 String::from_utf8_lossy(&stderr_buf.lock().expect("stderr buffer")).into_owned();
@@ -104,8 +131,7 @@ impl CommandRunner for SystemRunner {
                 out.timed_out = true;
             }
             if out.aborted_on.is_some() || out.timed_out {
-                let pid = rustix::process::Pid::from_child(&child);
-                let _ = rustix::process::kill_process_group(pid, rustix::process::Signal::KILL);
+                kill_group();
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
@@ -116,7 +142,7 @@ impl CommandRunner for SystemRunner {
         let _ = stderr_t.join();
         out.stderr =
             String::from_utf8_lossy(&stderr_buf.lock().expect("stderr buffer")).into_owned();
-        if out.aborted_on.is_none() {
+        if out.aborted_on.is_none() && out.status != Some(0) {
             out.aborted_on = matched(&out.stderr, &spec.abort_on_stderr);
         }
         Ok(out)
@@ -171,6 +197,30 @@ mod tests {
         assert!(out.timed_out);
         assert!(start.elapsed() < Duration::from_secs(5));
         assert_eq!(out.status, None);
+    }
+
+    #[test]
+    fn a_background_grandchild_does_not_hang_the_run() {
+        let start = Instant::now();
+        let out = SystemRunner
+            .run(&sh("sleep 10 & exit 0", 20_000, &[]))
+            .unwrap();
+        assert_eq!(out.status, Some(0));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_successful_command_is_not_marked_aborted() {
+        // The pattern shows up only once the command has exited 0.
+        let out = SystemRunner
+            .run(&sh(
+                "sleep 0.3; echo 'was in-use' >&2; exit 0",
+                20_000,
+                &["in-use"],
+            ))
+            .unwrap();
+        assert_eq!(out.status, Some(0));
+        assert_eq!(out.aborted_on, None);
     }
 
     #[test]

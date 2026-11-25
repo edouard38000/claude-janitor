@@ -4,7 +4,6 @@
 //! one through the Guard.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -43,22 +42,21 @@ impl PackageCaches {
         }
     }
 
-    /// pip cache files older than the cut-off, oldest first.
-    fn old_pip_files(&self, ctx: &Ctx) -> io::Result<Vec<(std::time::SystemTime, PathBuf, u64)>> {
-        let max_age = Duration::from_secs(ctx.config.pip_max_age_days * 24 * 3600);
+    /// pip cache files older than the cut-off, oldest first. Entries that
+    /// can't be read (vanished mid-walk, no permission) are skipped, so one
+    /// bad entry never cancels the uv and npm actions.
+    fn old_pip_files(&self, ctx: &Ctx) -> Vec<(std::time::SystemTime, PathBuf, u64)> {
+        let secs = ctx.config.pip_max_age_days.saturating_mul(24 * 3600);
         let cutoff = ctx
             .now
-            .checked_sub(max_age)
+            .checked_sub(Duration::from_secs(secs))
             .unwrap_or(std::time::UNIX_EPOCH);
         let mut found = Vec::new();
-        match fs::symlink_metadata(&self.pip_dir) {
-            Ok(m) if m.is_dir() => walk(&self.pip_dir, cutoff, &mut found)?,
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
+        if fs::symlink_metadata(&self.pip_dir).is_ok_and(|m| m.is_dir()) {
+            walk(&self.pip_dir, cutoff, &mut found);
         }
         found.sort();
-        Ok(found)
+        found
     }
 }
 
@@ -66,21 +64,26 @@ fn walk(
     dir: &Path,
     cutoff: std::time::SystemTime,
     found: &mut Vec<(std::time::SystemTime, PathBuf, u64)>,
-) -> io::Result<()> {
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
-        let meta = entry.metadata()?; // DirEntry::metadata doesn't follow symlinks
+) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        // DirEntry::metadata doesn't follow symlinks.
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
         let p = entry.path();
         if meta.is_dir() {
-            walk(&p, cutoff, found)?;
+            walk(&p, cutoff, found);
         } else if meta.is_file() {
-            let mtime = meta.modified()?;
-            if mtime < cutoff {
-                found.push((mtime, p, allocated(&meta)));
+            if let Ok(mtime) = meta.modified() {
+                if mtime < cutoff {
+                    found.push((mtime, p, allocated(&meta)));
+                }
             }
         }
     }
-    Ok(())
 }
 
 fn tail(s: &str) -> String {
@@ -101,7 +104,7 @@ impl Bucket for PackageCaches {
             self.command(ctx, &p.npm, &["cache", "verify"], &[]),
         ];
         actions.extend(
-            self.old_pip_files(ctx)?
+            self.old_pip_files(ctx)
                 .into_iter()
                 .map(|(_, path, size)| Action {
                     bucket: PACKAGE_CACHES.into(),
