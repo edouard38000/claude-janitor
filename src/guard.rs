@@ -228,7 +228,8 @@ impl Guard {
         }
         // `.git` anywhere below a directory.
         if meta.is_dir() {
-            if let Some(g) = find_git_below(&real).map_err(|e| Refusal::Unresolvable(e.to_string()))?
+            if let Some(g) =
+                find_git_below(&real).map_err(|e| Refusal::Unresolvable(e.to_string()))?
             {
                 return Err(Refusal::ContainsGit(g));
             }

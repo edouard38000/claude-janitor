@@ -65,17 +65,17 @@ enum Want {
 
 fn assert_case(guard: &Guard, path: &Path, want: Want) {
     let got = guard.check(path);
-    let ok = match (&want, &got) {
-        (Want::Accept, Ok(_)) => true,
-        (Want::Denylisted, Err(Refusal::Denylisted(_))) => true,
-        (Want::Outside, Err(Refusal::OutsideAllowlist)) => true,
-        (Want::Escape, Err(Refusal::SymlinkEscape(_))) => true,
-        (Want::Root, Err(Refusal::AllowRoot)) => true,
-        (Want::Git, Err(Refusal::ContainsGit(_))) => true,
-        (Want::ParentComponent, Err(Refusal::ParentComponent)) => true,
-        (Want::NotAbsolute, Err(Refusal::NotAbsolute)) => true,
-        _ => false,
-    };
+    let ok = matches!(
+        (&want, &got),
+        (Want::Accept, Ok(_))
+            | (Want::Denylisted, Err(Refusal::Denylisted(_)))
+            | (Want::Outside, Err(Refusal::OutsideAllowlist))
+            | (Want::Escape, Err(Refusal::SymlinkEscape(_)))
+            | (Want::Root, Err(Refusal::AllowRoot))
+            | (Want::Git, Err(Refusal::ContainsGit(_)))
+            | (Want::ParentComponent, Err(Refusal::ParentComponent))
+            | (Want::NotAbsolute, Err(Refusal::NotAbsolute))
+    );
     assert!(ok, "{}: wanted {want:?}, got {got:?}", path.display());
 }
 
