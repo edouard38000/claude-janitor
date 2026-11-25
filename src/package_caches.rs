@@ -13,8 +13,8 @@ use crate::config::PACKAGE_CACHES;
 use crate::guard::{allocated, RemoveError};
 
 /// What uv prints when another uv process holds the cache, before it waits.
-/// Matched loosely: uv says "Cache is currently in-use, waiting for other uv
-/// processes to finish or use `--force` to override".
+/// Matched loosely: uv 0.13 says "Cache is currently in-use, waiting for other
+/// uv processes to finish (use `--force` to override)".
 pub const UV_IN_USE: &[&str] = &["in-use", "in use", "waiting for other uv"];
 
 pub struct PackageCaches {

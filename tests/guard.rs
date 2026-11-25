@@ -420,3 +420,24 @@ fn narrowing_to_home_or_root_is_dropped() {
         .narrowed(Some(&[PathBuf::from("/"), f.home.clone()]), &[]);
     assert!(narrowed.allow_roots().is_empty());
 }
+
+#[test]
+fn extra_deny_inside_a_root_only_carves_it_out() {
+    let f = fixture();
+    let h = &f.home;
+    let wheel = h.join("Library/Caches/pip/wheels/x/old.whl");
+    touch(&wheel);
+    let http = h.join("Library/Caches/pip/http-v2/a/blob");
+    touch(&http);
+    let g = f
+        .guard
+        .clone()
+        .narrowed(None, &[h.join("Library/Caches/pip/wheels")]);
+    assert!(g.allow_roots().contains(&h.join("Library/Caches/pip")));
+    assert_case(&g, &wheel, Want::Denylisted);
+    assert_case(&g, &http, Want::Accept);
+    // An extra deny covering a whole root removes that root.
+    let g = f.guard.clone().narrowed(None, &[h.join("Library/Caches")]);
+    assert!(!g.allow_roots().contains(&h.join("Library/Caches/pip")));
+    assert!(g.allow_roots().contains(&h.join(".cache/uv")));
+}

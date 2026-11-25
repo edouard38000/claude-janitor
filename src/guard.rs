@@ -84,6 +84,9 @@ pub const HOME_ALLOW_ROOTS: &[&str] = &[".cache/uv", ".npm/_cacache", "Library/C
 pub struct Guard {
     allow: Vec<PathBuf>,
     deny: Vec<PathBuf>,
+    /// The compiled-in denylist only: a root may not contain one of these.
+    /// (A config `extra_deny` entry inside a root just carves it out.)
+    core_deny: Vec<PathBuf>,
     /// The home dir, as given and canonicalised: no root may contain it.
     homes: Vec<PathBuf>,
 }
@@ -147,7 +150,12 @@ impl Guard {
         }
         allow.sort();
         allow.dedup();
-        Guard { allow, deny, homes }
+        Guard {
+            allow,
+            core_deny: deny.clone(),
+            deny,
+            homes,
+        }
     }
 
     /// Narrow the Guard. With `allow_roots`, keep only the intersection of the
@@ -156,14 +164,19 @@ impl Guard {
     /// entries are added to the denylist. This can never widen the Guard.
     pub fn narrowed(self, allow_roots: Option<&[PathBuf]>, extra_deny: &[PathBuf]) -> Guard {
         let homes = self.homes;
+        let core_deny = self.core_deny;
         let mut deny = self.deny;
         deny.extend(extra_deny.iter().cloned().flat_map(with_canonical));
+        // Usable: safe against the compiled-in denylist, and not inside any
+        // deny entry (an extra entry inside a root only carves it out).
+        let usable =
+            |r: &Path| safe_root(r, &homes, &core_deny) && !deny.iter().any(|d| r.starts_with(d));
         let mut allow = match allow_roots {
             None => self.allow,
             Some(wanted) => {
                 let mut out = Vec::new();
                 for w in wanted.iter().cloned().flat_map(with_canonical) {
-                    if !safe_root(&w, &homes, &deny) {
+                    if !usable(&w) {
                         continue;
                     }
                     for b in &self.allow {
@@ -177,10 +190,15 @@ impl Guard {
                 out
             }
         };
-        allow.retain(|r| safe_root(r, &homes, &deny));
+        allow.retain(|r| usable(r));
         allow.sort();
         allow.dedup();
-        Guard { allow, deny, homes }
+        Guard {
+            allow,
+            deny,
+            core_deny,
+            homes,
+        }
     }
 
     /// The effective allowlisted roots.
