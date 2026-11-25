@@ -17,7 +17,7 @@ claude-janitor uninstall        # stop and remove the LaunchAgent
 
 ### Running hourly: install / uninstall
 
-`claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). launchd's PATH is minimal, so the plist sets `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `HOME`.
+`claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). Re-run `install` if that binary moves. launchd's PATH is minimal, so the plist sets `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `HOME`.
 
 `claude-janitor uninstall` boots the agent out and removes the plist. Both commands are idempotent. Check it with `launchctl print gui/$(id -u)/com.edouard.claude-janitor`.
 

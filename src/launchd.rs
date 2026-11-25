@@ -120,7 +120,7 @@ fn service(uid: u32) -> String {
 fn not_loaded(out: &CmdOutput) -> bool {
     let text = format!("{} {}", out.stdout, out.stderr).to_ascii_lowercase();
     matches!(out.status, Some(3) | Some(113))
-        || ["no such process", "could not find", "not loaded"]
+        || ["no such process", "could not find specified service"]
             .iter()
             .any(|p| text.contains(p))
 }
