@@ -1,0 +1,430 @@
+//! The Guard: the safety core every path deletion goes through.
+//!
+//! A path may be deleted only when, after resolving symlinks in its parent
+//! directories, it lies strictly inside one of the allowlisted roots, outside
+//! every denylisted directory, does not escape through a symlink, and neither
+//! it nor any directory between it and its root holds a `.git` entry.
+//!
+//! The allowlist and denylist are compiled in ([`Guard::builtin`]); config can
+//! only narrow them ([`Guard::narrowed`]). A root that is, or resolves to, an
+//! ancestor of the home dir or of a denylisted dir is dropped, and the session
+//! scratch root must be a real directory owned by the user.
+//!
+//! Removal works relative to directory file descriptors opened with
+//! `O_NOFOLLOW` (`openat`/`unlinkat`), so swapping a directory for a symlink
+//! mid-removal can't redirect it; it never crosses into another filesystem.
+//! Every deletion of the crate lives in this module.
+
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::io;
+use std::os::fd::AsFd;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+
+use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags};
+
+/// Why the Guard refused a path.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum Refusal {
+    #[error("path is not absolute")]
+    NotAbsolute,
+    #[error("path has a `..` component")]
+    ParentComponent,
+    #[error("path cannot be resolved: {0}")]
+    Unresolvable(String),
+    #[error("path is under denylisted {0}")]
+    Denylisted(PathBuf),
+    #[error("path is outside every allowlisted root")]
+    OutsideAllowlist,
+    #[error("path escapes its root through a symlink to {0}")]
+    SymlinkEscape(PathBuf),
+    #[error("path is an allowlisted root itself")]
+    AllowRoot,
+    #[error("path is in or contains a git working tree ({0})")]
+    ContainsGit(PathBuf),
+}
+
+/// A failed [`Guard::remove`].
+#[derive(Debug, thiserror::Error)]
+pub enum RemoveError {
+    #[error("refused by the Guard: {0}")]
+    Refused(#[from] Refusal),
+    #[error("removal failed after freeing {bytes_freed} bytes: {source}")]
+    Io {
+        bytes_freed: u64,
+        #[source]
+        source: io::Error,
+    },
+}
+
+/// Directories under the home dir that are never deletable (story 10).
+pub const DENYLIST: &[&str] = &[
+    "Movies",
+    "Documents",
+    "Desktop",
+    "Downloads",
+    "Pictures",
+    "Music",
+    "Library/Mobile Documents",
+    ".claude/projects",
+];
+
+/// Package-cache roots under the home dir that may be deleted from.
+/// uv: `~/.cache/uv` (uv's default on macOS and Linux); npm: the `_cacache`
+/// content store; pip: `~/Library/Caches/pip` (pip's default on macOS).
+pub const HOME_ALLOW_ROOTS: &[&str] = &[".cache/uv", ".npm/_cacache", "Library/Caches/pip"];
+
+/// The compiled-in allowlist and denylist, possibly narrowed by config.
+///
+/// Every entry is kept both as given and canonicalised (when it exists), so
+/// that `/tmp` → `/private/tmp`-style symlinks can't slip a path past a check.
+#[derive(Debug, Clone)]
+pub struct Guard {
+    allow: Vec<PathBuf>,
+    deny: Vec<PathBuf>,
+    /// The compiled-in denylist only: a root may not contain one of these.
+    /// (A config `extra_deny` entry inside a root just carves it out.)
+    core_deny: Vec<PathBuf>,
+    /// The home dir, as given and canonicalised: no root may contain it.
+    homes: Vec<PathBuf>,
+}
+
+fn with_canonical(p: PathBuf) -> Vec<PathBuf> {
+    let mut v = vec![p.clone()];
+    if let Ok(c) = p.canonicalize() {
+        if c != p {
+            v.push(c);
+        }
+    }
+    v
+}
+
+fn lexically_clean(p: &Path) -> bool {
+    p.is_absolute() && !p.components().any(|c| c == Component::ParentDir)
+}
+
+/// A root is usable only if it is a clean absolute path that is not `/`, not
+/// the home dir or an ancestor of it, and neither inside nor an ancestor of a
+/// denylisted dir. This stops a root symlinked to `~` (or `/Users`, or
+/// `~/Documents`) from widening the allowlist.
+fn safe_root(r: &Path, homes: &[PathBuf], deny: &[PathBuf]) -> bool {
+    lexically_clean(r)
+        && r.parent().is_some()
+        && !homes.iter().any(|h| h.starts_with(r))
+        && !deny.iter().any(|d| r.starts_with(d) || d.starts_with(r))
+}
+
+/// The session scratch root must not be a symlink and, when it exists, must
+/// be a directory owned by `uid` (`/private/tmp` is world-writable, so anyone
+/// could pre-create it).
+fn scratch_root_ok(root: &Path, uid: u32) -> bool {
+    match fs::symlink_metadata(root) {
+        Ok(m) => m.is_dir() && m.uid() == uid,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+impl Guard {
+    /// The compiled-in roots for `home` and the session scratch base
+    /// (`/private/tmp` in production) of user `uid`.
+    pub fn builtin(home: &Path, scratch_base: &Path, uid: u32) -> Guard {
+        let homes = with_canonical(home.to_path_buf());
+        let deny: Vec<PathBuf> = DENYLIST
+            .iter()
+            .flat_map(|d| with_canonical(home.join(d)))
+            .collect();
+        let scratch = scratch_base.join(format!("claude-{uid}"));
+        let mut lexical: Vec<PathBuf> = HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)).collect();
+        if scratch_root_ok(&scratch, uid) {
+            lexical.push(scratch);
+        }
+        let mut allow = Vec::new();
+        for root in lexical {
+            let forms = with_canonical(root);
+            // If either form of a root is unsafe, the root is dropped whole.
+            if forms.iter().all(|r| safe_root(r, &homes, &deny)) {
+                allow.extend(forms);
+            }
+        }
+        allow.sort();
+        allow.dedup();
+        Guard {
+            allow,
+            core_deny: deny.clone(),
+            deny,
+            homes,
+        }
+    }
+
+    /// Narrow the Guard. With `allow_roots`, keep only the intersection of the
+    /// built-in roots with the given ones (an entry outside every built-in root
+    /// is dropped; an empty list leaves nothing deletable). `extra_deny`
+    /// entries are added to the denylist. This can never widen the Guard.
+    pub fn narrowed(self, allow_roots: Option<&[PathBuf]>, extra_deny: &[PathBuf]) -> Guard {
+        let homes = self.homes;
+        let core_deny = self.core_deny;
+        let mut deny = self.deny;
+        deny.extend(extra_deny.iter().cloned().flat_map(with_canonical));
+        // Usable: safe against the compiled-in denylist, and not inside any
+        // deny entry (an extra entry inside a root only carves it out).
+        let usable =
+            |r: &Path| safe_root(r, &homes, &core_deny) && !deny.iter().any(|d| r.starts_with(d));
+        let mut allow = match allow_roots {
+            None => self.allow,
+            Some(wanted) => {
+                let mut out = Vec::new();
+                for w in wanted.iter().cloned().flat_map(with_canonical) {
+                    if !usable(&w) {
+                        continue;
+                    }
+                    for b in &self.allow {
+                        if w.starts_with(b) {
+                            out.push(w.clone());
+                        } else if b.starts_with(&w) {
+                            out.push(b.clone());
+                        }
+                    }
+                }
+                out
+            }
+        };
+        allow.retain(|r| usable(r));
+        allow.sort();
+        allow.dedup();
+        Guard {
+            allow,
+            deny,
+            core_deny,
+            homes,
+        }
+    }
+
+    /// The effective allowlisted roots.
+    pub fn allow_roots(&self) -> &[PathBuf] {
+        &self.allow
+    }
+
+    fn root_of(&self, p: &Path) -> Option<&Path> {
+        self.allow
+            .iter()
+            .filter(|r| p.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .map(PathBuf::as_path)
+    }
+
+    fn denied_by(&self, p: &Path) -> Option<&Path> {
+        self.deny
+            .iter()
+            .find(|d| p.starts_with(d))
+            .map(PathBuf::as_path)
+    }
+
+    /// Check `path`; on success return its resolved path (parent directories
+    /// canonicalised, the final component kept as is, so a symlink leaf is
+    /// returned as the link itself, never its target).
+    pub fn check(&self, path: &Path) -> Result<PathBuf, Refusal> {
+        if !path.is_absolute() {
+            return Err(Refusal::NotAbsolute);
+        }
+        if path.components().any(|c| c == Component::ParentDir) {
+            return Err(Refusal::ParentComponent);
+        }
+        if let Some(d) = self.denied_by(path) {
+            return Err(Refusal::Denylisted(d.to_path_buf()));
+        }
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(Refusal::OutsideAllowlist);
+        };
+        let real_parent = parent
+            .canonicalize()
+            .map_err(|e| Refusal::Unresolvable(e.to_string()))?;
+        let real = real_parent.join(name);
+        let meta = fs::symlink_metadata(&real).map_err(|e| Refusal::Unresolvable(e.to_string()))?;
+
+        let lexical_root = self.root_of(path);
+        let Some(root) = self.root_of(&real) else {
+            if lexical_root.is_some() {
+                return Err(Refusal::SymlinkEscape(real));
+            }
+            if let Some(d) = self.denied_by(&real) {
+                return Err(Refusal::Denylisted(d.to_path_buf()));
+            }
+            return Err(Refusal::OutsideAllowlist);
+        };
+        if let Some(d) = self.denied_by(&real) {
+            return Err(Refusal::Denylisted(d.to_path_buf()));
+        }
+        if real == root {
+            return Err(Refusal::AllowRoot);
+        }
+
+        if meta.file_type().is_symlink() {
+            // Unlinking never touches the target, but a link that resolves
+            // outside every root (or into the denylist) is refused anyway.
+            if let Ok(target) = real.canonicalize() {
+                if self.root_of(&target).is_none() || self.denied_by(&target).is_some() {
+                    return Err(Refusal::SymlinkEscape(target));
+                }
+            }
+        }
+
+        // `.git` in the path itself or in any directory from the root down.
+        let mut dir = Some(real.as_path());
+        while let Some(d) = dir {
+            if d.file_name().is_some_and(|n| n == ".git") {
+                return Err(Refusal::ContainsGit(d.to_path_buf()));
+            }
+            let dot_git = d.join(".git");
+            if fs::symlink_metadata(&dot_git).is_ok() {
+                return Err(Refusal::ContainsGit(dot_git));
+            }
+            if d == root {
+                break;
+            }
+            dir = d.parent();
+        }
+        // `.git` anywhere below a directory.
+        if meta.is_dir() {
+            if let Some(g) =
+                find_git_below(&real).map_err(|e| Refusal::Unresolvable(e.to_string()))?
+            {
+                return Err(Refusal::ContainsGit(g));
+            }
+        }
+        Ok(real)
+    }
+
+    /// Size on disk of `path` (allocated blocks, never following symlinks),
+    /// after a [`Guard::check`]. Used to estimate path actions.
+    pub fn size_on_disk(&self, path: &Path) -> Result<u64, RemoveError> {
+        let real = self.check(path)?;
+        tree_size(&real).map_err(|source| RemoveError::Io {
+            bytes_freed: 0,
+            source,
+        })
+    }
+
+    /// Check `path` and remove it (a file, a symlink, or a whole directory
+    /// tree), never following symlinks and never leaving the filesystem the
+    /// path is on. Returns the bytes on disk freed.
+    pub fn remove(&self, path: &Path) -> Result<u64, RemoveError> {
+        let real = self.check(path)?;
+        let io_err = |bytes_freed, source| RemoveError::Io {
+            bytes_freed,
+            source,
+        };
+        let (Some(parent), Some(name)) = (real.parent(), real.file_name()) else {
+            return Err(Refusal::OutsideAllowlist.into());
+        };
+        // `parent` is canonical (no symlinks); O_NOFOLLOW guards its last
+        // component against a swap since the check, and the inode must still
+        // be the one `check` resolved.
+        let dir = rustix::fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| io_err(0, e.into()))?;
+        let opened = rustix::fs::fstat(&dir).map_err(|e| io_err(0, e.into()))?;
+        let now = fs::symlink_metadata(parent).map_err(|e| io_err(0, e))?;
+        if opened.st_ino as u64 != now.ino() || opened.st_dev as u64 != now.dev() {
+            return Err(io_err(
+                0,
+                io::Error::other("parent directory changed under us"),
+            ));
+        }
+        let name = CString::new(name.as_bytes()).map_err(|e| io_err(0, io::Error::other(e)))?;
+        let mut freed = 0;
+        remove_at(&dir, &name, opened.st_dev as u64, &mut freed)
+            .map_err(|source| io_err(freed, source))?;
+        Ok(freed)
+    }
+}
+
+/// Remove `name` inside the directory `dir`, recursing through directory
+/// fds opened with `O_NOFOLLOW`, so no path is ever re-resolved.
+fn remove_at(dir: impl AsFd, name: &CStr, dev: u64, freed: &mut u64) -> io::Result<()> {
+    let dir = dir.as_fd();
+    if name.to_bytes() == b".git" {
+        return Err(io::Error::other("found .git while removing"));
+    }
+    let st = rustix::fs::statat(dir, name, AtFlags::SYMLINK_NOFOLLOW)?;
+    let is_dir = FileType::from_raw_mode(st.st_mode as _) == FileType::Directory;
+    if is_dir {
+        if st.st_dev as u64 != dev {
+            return Err(io::Error::other(
+                "refusing to cross into another filesystem",
+            ));
+        }
+        let child = rustix::fs::openat(
+            dir,
+            name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        let cst = rustix::fs::fstat(&child)?;
+        if cst.st_ino != st.st_ino || cst.st_dev != st.st_dev {
+            return Err(io::Error::other("directory changed under us"));
+        }
+        let mut names = Vec::new();
+        for entry in Dir::read_from(&child)? {
+            let entry = entry?;
+            let n = entry.file_name();
+            if n.to_bytes() != b"." && n.to_bytes() != b".." {
+                names.push(n.to_owned());
+            }
+        }
+        for n in &names {
+            remove_at(&child, n, dev, freed)?;
+        }
+        rustix::fs::unlinkat(dir, name, AtFlags::REMOVEDIR)?;
+    } else {
+        rustix::fs::unlinkat(dir, name, AtFlags::empty())?;
+    }
+    let blocks = (st.st_blocks as u64).saturating_mul(512);
+    // Unlinking one of several hard links frees nothing.
+    if is_dir || st.st_nlink as u64 <= 1 {
+        *freed = freed.saturating_add(blocks);
+    }
+    Ok(())
+}
+
+/// Bytes freed by unlinking one inode: its allocated blocks (sparse files
+/// aren't overcounted), or 0 for a file with other hard links. APFS clones
+/// still report their full blocks; the Run log's free-space delta shows the
+/// real effect.
+pub fn allocated(meta: &fs::Metadata) -> u64 {
+    if !meta.is_dir() && meta.nlink() > 1 {
+        return 0;
+    }
+    meta.blocks().saturating_mul(512)
+}
+
+fn find_git_below(dir: &Path) -> io::Result<Option<PathBuf>> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if entry.file_name() == ".git" {
+            return Ok(Some(p));
+        }
+        if entry.file_type()?.is_dir() {
+            if let Some(g) = find_git_below(&p)? {
+                return Ok(Some(g));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn tree_size(p: &Path) -> io::Result<u64> {
+    let meta = fs::symlink_metadata(p)?;
+    let mut total = allocated(&meta);
+    if meta.is_dir() {
+        for entry in fs::read_dir(p)? {
+            total = total.saturating_add(tree_size(&entry?.path())?);
+        }
+    }
+    Ok(total)
+}
