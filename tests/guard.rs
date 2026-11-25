@@ -129,7 +129,7 @@ fn the_allow_roots_themselves_are_refused() {
     let h = &f.home;
     for p in [
         h.join(".cache/uv"),
-        h.join(".npm"),
+        h.join(".npm/_cacache"),
         h.join("Library/Caches/pip"),
     ] {
         assert_case(&f.guard, &p, Want::Root);
@@ -275,4 +275,44 @@ fn config_can_only_narrow() {
         .narrowed(None, &[h.join(".cache/uv/archive-v0")]);
     assert_case(&denied, &uv_file, Want::Denylisted);
     assert_case(&denied, &pip_file, Want::Accept);
+}
+
+#[test]
+fn remove_never_follows_symlinks_and_counts_allocated_bytes() {
+    let f = fixture();
+    let h = &f.home;
+    let outside = h.join("elsewhere/keep.bin");
+    fs::write(&outside, vec![7u8; 128 * 1024]).unwrap();
+    let dir = h.join(".cache/uv/archive-v0/abc");
+    fs::write(dir.join("big.bin"), vec![1u8; 256 * 1024]).unwrap();
+    fs::create_dir_all(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/more.bin"), vec![2u8; 64 * 1024]).unwrap();
+    // A symlink inside the tree pointing at a file inside the same root.
+    symlink(dir.join("big.bin"), dir.join("sub/alias")).unwrap();
+
+    let expected = f.guard.size_on_disk(&dir).unwrap();
+    assert!(expected >= 256 * 1024, "allocated size {expected}");
+    let freed = f.guard.remove(&dir).unwrap();
+    assert_eq!(freed, expected);
+    assert!(!dir.exists());
+    assert_eq!(fs::read(&outside).unwrap().len(), 128 * 1024);
+
+    // Refused paths are left in place.
+    let doc = h.join("Documents/thesis.pdf");
+    touch(&doc);
+    assert!(f.guard.remove(&doc).is_err());
+    assert!(doc.exists());
+}
+
+#[test]
+fn removing_a_symlink_removes_only_the_link() {
+    let f = fixture();
+    let h = &f.home;
+    let target = h.join(".cache/uv/archive-v0/abc/target");
+    touch(&target);
+    let link = h.join(".cache/uv/archive-v0/link");
+    symlink(&target, &link).unwrap();
+    f.guard.remove(&link).unwrap();
+    assert!(fs::symlink_metadata(&link).is_err());
+    assert!(target.exists());
 }
