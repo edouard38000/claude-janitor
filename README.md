@@ -11,7 +11,17 @@ claude-janitor run              # one Run (also the default with no subcommand)
 claude-janitor report           # the last 10 Runs, one line each
 claude-janitor report -n 50     # the last 50
 claude-janitor report --json    # the raw Run log lines (JSON Lines)
+claude-janitor install          # run hourly via launchd (see below)
+claude-janitor uninstall        # stop and remove the LaunchAgent
 ```
+
+### Running hourly: install / uninstall
+
+`claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). launchd's PATH is minimal, so the plist sets `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `HOME`.
+
+`claude-janitor uninstall` boots the agent out and removes the plist. Both commands are idempotent. Check it with `launchctl print gui/$(id -u)/com.edouard.claude-janitor`.
+
+When a real (not dry) Run frees more than 0.5 GB, a macOS notification says "🧹 freed X GB (now Y GB free)". A failing notification never fails the Run.
 
 A Run:
 
@@ -31,6 +41,18 @@ In this order:
 - pip cache files (`~/Library/Caches/pip`) older than `pip_max_age_days`, oldest first, each deleted through the Guard.
 
 A command counts as one unit: it is measured by the change in free space whatever its outcome (a command killed at its timeout may still have freed space), and if it takes the Run past the Per-run cap the Run ends there. A pip file that would take the Run past the cap is not deleted, and the Run ends. A failing command or a refused path is logged and the Run carries on.
+
+### Session scratch Bucket
+
+Claude Code keeps one scratch folder per session at `/private/tmp/claude-<uid>/<project-slug>/<session-uuid>/` (the slug is the session's cwd with `/` turned into `-`). Only `<project-slug>/<uuid>` directories whose name is a uuid are candidates; the scratch root, the project-slug dirs and anything else are never deleted, and symlinked slugs or session entries are skipped.
+
+The liveness rule: a session folder is deleted only if all three hold:
+
+1. its uuid appears in no running process's full command line (`ps -axww -o pid=,command=`). A live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts;
+2. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use");
+3. nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
+
+If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and the three checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
 
 ### The Guard
 
@@ -68,4 +90,4 @@ uv = "uv"
 npm = "npm"
 ```
 
-GB means 10^9 bytes, as Finder counts. `session-scratch` is accepted but not implemented yet (ticket #3).
+GB means 10^9 bytes, as Finder counts.

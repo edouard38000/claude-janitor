@@ -10,13 +10,16 @@ use clap::{Parser, Subcommand};
 use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::SystemClock;
 use claude_janitor::command::SystemRunner;
-use claude_janitor::config::{Config, GB, PACKAGE_CACHES};
+use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
 use claude_janitor::disk::StatvfsProbe;
 use claude_janitor::guard::Guard;
+use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
+use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::PackageCaches;
 use claude_janitor::report::format_report;
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
+use claude_janitor::session_scratch::{Lsof, PsTable, SessionScratch};
 
 #[derive(Parser)]
 #[command(
@@ -48,6 +51,10 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Install the hourly LaunchAgent for this binary and load it.
+    Install,
+    /// Unload the LaunchAgent and remove its plist.
+    Uninstall,
 }
 
 /// Where everything lives, derived from the home dir.
@@ -93,7 +100,29 @@ fn real_main() -> Result<ExitCode> {
     let paths = Paths::from_home(&home);
     let log = RunLog::new(&paths.log);
 
+    let uid = rustix::process::getuid().as_raw();
+
     match cli.cmd.unwrap_or(Cmd::Run { dry_run: false }) {
+        Cmd::Install => {
+            let program = std::env::current_exe()
+                .and_then(|p| p.canonicalize())
+                .context("finding this binary's path")?;
+            let agent = AgentPaths::from_home(&paths.home);
+            launchd::install(&program, uid, &agent, &SystemLaunchctl)?;
+            println!(
+                "installed {} (runs {} run hourly); logs in {}",
+                agent.plist.display(),
+                program.display(),
+                agent.logs.display()
+            );
+            Ok(ExitCode::SUCCESS)
+        }
+        Cmd::Uninstall => {
+            let agent = AgentPaths::from_home(&paths.home);
+            launchd::uninstall(uid, &agent, &SystemLaunchctl)?;
+            println!("uninstalled {}", launchd::LABEL);
+            Ok(ExitCode::SUCCESS)
+        }
         Cmd::Report { last, json } => {
             let lines = log.last_lines(last)?;
             if json {
@@ -108,15 +137,19 @@ fn real_main() -> Result<ExitCode> {
         Cmd::Run { dry_run } => {
             let config_path = cli.config.unwrap_or(paths.config.clone());
             let config = Config::load(&config_path, &paths.home)?;
-            let uid = rustix::process::getuid().as_raw();
             let guard = Guard::builtin(&paths.home, &paths.scratch_base, uid)
                 .narrowed(config.allow_roots.as_deref(), &config.extra_deny);
             let mut buckets: Vec<Box<dyn Bucket>> = Vec::new();
             for name in &config.buckets {
                 if name == PACKAGE_CACHES {
                     buckets.push(Box::new(PackageCaches::new(&paths.pip_dir)));
+                } else if name == SESSION_SCRATCH {
+                    buckets.push(Box::new(SessionScratch {
+                        root: paths.scratch_base.join(format!("claude-{uid}")),
+                        procs: &PsTable,
+                        open_files: &Lsof,
+                    }));
                 }
-                // session-scratch arrives with ticket #3.
             }
             let probe = StatvfsProbe {
                 path: paths.home.clone(),
@@ -144,6 +177,10 @@ fn real_main() -> Result<ExitCode> {
                 if dry_run { "would free" } else { "freed" },
                 rec.freed_total as f64 / GB,
             );
+            // A notifier failure never fails the Run.
+            if let Err(e) = notify_run(&rec, &Osascript) {
+                eprintln!("claude-janitor: notification failed: {e}");
+            }
             Ok(if rec.status == STATUS_FAILED {
                 ExitCode::FAILURE
             } else {
