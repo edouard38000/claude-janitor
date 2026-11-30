@@ -172,8 +172,8 @@ impl Processes for SysProcesses {
 ///   wrote `pid <pid> since …` (no parenthesised part); both are read. The file
 ///   is never removed, so it counts only while one of its pids runs.
 /// - a waiter is not written anywhere: it is the perl process running the
-///   cargo-queue script (`perl …/cargo build …`) that has no slot yet. It is
-///   read from the process list, with its cwd.
+///   cargo-queue script (`perl …/cargo build …`). It is read from the
+///   process list, with its cwd; the parent of a running build matches too.
 pub struct CargoQueueFiles {
     pub dir: PathBuf,
 }
@@ -221,12 +221,14 @@ fn base_name(arg: &str) -> &str {
         .unwrap_or(arg)
 }
 
-/// A perl process running the cargo-queue script, still waiting for a slot.
+/// A perl process running the cargo-queue script: a waiter, or the parent of
+/// a running build.
 ///
 /// Since cargo-queue forks, the perl parent of a running build (the slot
 /// holder's `queue_pid`) matches too, so a holder is also listed as a waiter.
 /// That is harmless: it has the same cwd and args as the build, so it guards
-/// the same folders.
+/// the same folders. It also covers the moment between taking the slot and
+/// writing the who file, when that file still names the last holder.
 fn is_waiter(cmd: &[String]) -> bool {
     let Some(first) = cmd.first() else {
         return false;
@@ -304,13 +306,13 @@ impl CargoQueue for CargoQueueFiles {
                 .iter()
                 .filter(|p| p.pid == who.pid || Some(p.pid) == who.queue_pid)
                 .collect();
-            let Some(first) = live.first() else {
+            if live.is_empty() {
                 continue;
-            };
+            }
             let pid = if live.iter().any(|p| p.pid == who.pid) {
                 who.pid
             } else {
-                first.pid
+                live[0].pid
             };
             let args: Vec<String> = who.args.split_whitespace().map(str::to_string).collect();
             let mut dirs = build_dirs(Some(&who.cwd), &args);
