@@ -7,7 +7,7 @@ use crate::config::GB;
 use crate::runlog::RunRecord;
 use crate::unreachable::{tilde, Notice};
 
-fn gb(bytes: u64) -> String {
+pub(crate) fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / GB)
 }
 
@@ -80,6 +80,12 @@ pub fn format_unreachable(notice: &Notice, home: &Path) -> String {
     }
     if notice.dirs.is_empty() {
         out.push_str("  (none found)\n");
+    }
+    if notice.unreadable > 0 {
+        out.push_str(&format!(
+            "  ({} folders could not be read and count as empty; the LaunchAgent may need Full Disk Access)\n",
+            notice.unreadable
+        ));
     }
     if !notice.notified {
         out.push_str("  (no notification was sent)\n");

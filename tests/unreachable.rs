@@ -19,11 +19,11 @@ use claude_janitor::report::format_unreachable;
 use claude_janitor::runlog::{RunLog, RunRecord};
 use claude_janitor::runner::{floor_unreachable, Runner, EXHAUSTED};
 use claude_janitor::unreachable::{
-    notice_after_run, DirSize, NoticeCtx, NoticeStore, PduScan, SizeScan, TOP_N,
+    notice_after_run, NoticeCtx, NoticeStore, PduScan, Scan, SizeScan, TOP_N,
 };
 
-/// 2027-01-15 12:00:00 UTC: midday, so +-1 h stays on the same local date
-/// in any time zone a test machine is likely to use.
+/// Midday UTC; same-day Runs are a minute apart, so they share a local date
+/// in every time zone but for a one-minute window.
 const NOON: u64 = 1_800_000_000 - 1_800_000_000 % 86_400 + 12 * 3600;
 const MB: usize = 1 << 20;
 
@@ -67,12 +67,7 @@ impl Notifier for FakeNotifier {
 /// Counts scans and delegates to the real one.
 struct CountingScan(Cell<usize>);
 impl SizeScan for CountingScan {
-    fn largest_dirs(
-        &self,
-        home: &Path,
-        excluded: &[PathBuf],
-        n: usize,
-    ) -> io::Result<Vec<DirSize>> {
+    fn largest_dirs(&self, home: &Path, excluded: &[PathBuf], n: usize) -> io::Result<Scan> {
         self.0.set(self.0.get() + 1);
         PduScan.largest_dirs(home, excluded, n)
     }
@@ -235,9 +230,9 @@ fn a_second_such_run_the_same_day_sends_none_and_does_not_rescan() {
     let first = w.run(LOW, at(NOON));
     assert!(w.hook(&first, &scan, &notifier, at(NOON)).is_some());
 
-    let second = w.run(LOW, at(NOON + 3600));
+    let second = w.run(LOW, at(NOON + 60));
     assert!(floor_unreachable(&second));
-    assert!(w.hook(&second, &scan, &notifier, at(NOON + 3600)).is_none());
+    assert!(w.hook(&second, &scan, &notifier, at(NOON + 60)).is_none());
     assert_eq!(notifier.shown.borrow().len(), 1);
     assert_eq!(scan.0.get(), 1);
 
@@ -322,4 +317,24 @@ fn a_failing_notifier_is_recorded_and_still_counts_for_the_day() {
     let ok = FakeNotifier::default();
     assert!(w.hook(&rec, &PduScan, &ok, at(NOON + 60)).is_none());
     assert!(ok.shown.borrow().is_empty());
+}
+
+#[test]
+fn unreadable_folders_are_counted_and_reported() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = World::new();
+    let locked = w.home.join("Library/Mail");
+    fs::create_dir_all(&locked).unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let rec = w.run(LOW, at(NOON));
+    let notice = w
+        .hook(&rec, &PduScan, &FakeNotifier::default(), at(NOON))
+        .unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    if rustix::process::geteuid().is_root() {
+        return; // root reads anything: nothing to observe
+    }
+    assert_eq!(notice.unreadable, 1);
+    let text = format_unreachable(&notice, &w.home);
+    assert!(text.contains("1 folders could not be read"), "{text}");
 }

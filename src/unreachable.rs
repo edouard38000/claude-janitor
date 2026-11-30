@@ -15,6 +15,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
 use chrono::{DateTime, Local, SecondsFormat};
@@ -23,8 +24,8 @@ use parallel_disk_usage::size::Bytes;
 use parallel_disk_usage::tree_builder::{Info, TreeBuilder};
 use serde::{Deserialize, Serialize};
 
-use crate::config::GB;
 use crate::notify::{Notifier, TITLE};
+use crate::report::gb;
 use crate::runlog::RunRecord;
 
 /// How many folders the notice lists.
@@ -54,15 +55,27 @@ pub struct Notice {
     pub dirs: Vec<DirSize>,
     /// Whether the notification went out.
     pub notified: bool,
+    /// Folders the scan could not read (counted as empty): macOS privacy
+    /// protection hides some from a launchd agent without Full Disk Access.
+    #[serde(default)]
+    pub unreadable: usize,
     /// Why it did not, or why the scan failed.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub error: Option<String>,
 }
 
+/// What a scan found.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Scan {
+    /// Largest first.
+    pub dirs: Vec<DirSize>,
+    /// Paths that could not be read, so were counted as empty.
+    pub unreadable: usize,
+}
+
 /// Finds the largest folders under `home`, skipping `excluded` subtrees.
 pub trait SizeScan {
-    fn largest_dirs(&self, home: &Path, excluded: &[PathBuf], n: usize)
-        -> io::Result<Vec<DirSize>>;
+    fn largest_dirs(&self, home: &Path, excluded: &[PathBuf], n: usize) -> io::Result<Scan>;
 }
 
 /// The real scan, built on parallel-disk-usage.
@@ -75,18 +88,19 @@ struct Entry {
 }
 
 impl SizeScan for PduScan {
-    fn largest_dirs(
-        &self,
-        home: &Path,
-        excluded: &[PathBuf],
-        n: usize,
-    ) -> io::Result<Vec<DirSize>> {
+    fn largest_dirs(&self, home: &Path, excluded: &[PathBuf], n: usize) -> io::Result<Scan> {
         let dev = fs::symlink_metadata(home)?.dev();
+        let unreadable = AtomicUsize::new(0);
+        let unreadable_ref = &unreadable;
+        let failed = move || {
+            unreadable_ref.fetch_add(1, Ordering::Relaxed);
+        };
         let get_info = |path: &PathBuf| -> Info<Entry, Bytes> {
             if excluded.iter().any(|r| r == path) {
                 return Info::default();
             }
             let Ok(meta) = fs::symlink_metadata(path) else {
+                failed();
                 return Info::default();
             };
             let size = Bytes::from(crate::guard::allocated(&meta));
@@ -105,7 +119,10 @@ impl SizeScan for PduScan {
                         })
                         .collect()
                 })
-                .unwrap_or_default();
+                .unwrap_or_else(|_| {
+                    failed();
+                    Vec::new()
+                });
             Info { size, children }
         };
         let tree: DataTree<Entry, Bytes> = TreeBuilder {
@@ -121,7 +138,10 @@ impl SizeScan for PduScan {
             max_depth: MAX_DEPTH as u64 + 1,
         }
         .into();
-        Ok(pick_largest(&tree, home, n))
+        Ok(Scan {
+            dirs: pick_largest(&tree, home, n),
+            unreadable: unreadable.into_inner(),
+        })
     }
 }
 
@@ -252,10 +272,6 @@ pub fn tilde(path: &Path, home: &Path) -> String {
     }
 }
 
-fn gb(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / GB)
-}
-
 /// The notification text for a notice.
 pub fn message_for(notice: &Notice, home: &Path) -> String {
     let names: Vec<String> = notice
@@ -297,14 +313,21 @@ pub fn notice_after_run(rec: &RunRecord, ctx: &NoticeCtx) -> io::Result<Option<N
         free: rec.free_after.unwrap_or(0),
         floor: rec.floor,
         dirs: Vec::new(),
+        unreadable: 0,
         notified: false,
-        error: None,
+        error: Some("scan in progress".into()),
     };
+    // Claim the day before the (slow) scan, so a Run started meanwhile, or
+    // after a crash, does not scan or notify again today.
+    ctx.store.save(&notice)?;
+    notice.error = None;
     match ctx.scan.largest_dirs(ctx.home, ctx.excluded, TOP_N) {
-        Ok(dirs) => notice.dirs = dirs,
+        Ok(scan) => {
+            notice.dirs = scan.dirs;
+            notice.unreadable = scan.unreadable;
+        }
         Err(e) => notice.error = Some(format!("scan failed: {e}")),
     }
-    // Stored before notifying, so a crash can't cause a second notice today.
     ctx.store.save(&notice)?;
     match ctx.notifier.notify(TITLE, &message_for(&notice, ctx.home)) {
         Ok(()) => notice.notified = true,
