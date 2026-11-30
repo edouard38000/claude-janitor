@@ -10,6 +10,11 @@
 //! ancestor of the home dir or of a denylisted dir is dropped, and the session
 //! scratch root must be a real directory owned by the user.
 //!
+//! One exception to the `.git` rule (ADR 0001): under `~/code`, a root for
+//! this exception only, the Guard allows a directory named `target` that sits
+//! next to a `Cargo.toml`, is ignored (and not tracked) by git and holds no
+//! `.git`. Nothing else under `~/code` is deletable.
+//!
 //! Removal works relative to directory file descriptors opened with
 //! `O_NOFOLLOW` (`openat`/`unlinkat`), so swapping a directory for a symlink
 //! mid-removal can't redirect it; it never crosses into another filesystem.
@@ -44,6 +49,8 @@ pub enum Refusal {
     AllowRoot,
     #[error("path is in or contains a git working tree ({0})")]
     ContainsGit(PathBuf),
+    #[error("not an ignored build target: {0}")]
+    NotBuildTarget(&'static str),
 }
 
 /// A failed [`Guard::remove`].
@@ -71,10 +78,25 @@ pub const DENYLIST: &[&str] = &[
     ".claude/projects",
 ];
 
-/// Package-cache roots under the home dir that may be deleted from.
+/// Cache roots under the home dir that may be deleted from.
 /// uv: `~/.cache/uv` (uv's default on macOS and Linux); npm: the `_cacache`
-/// content store; pip: `~/Library/Caches/pip` (pip's default on macOS).
-pub const HOME_ALLOW_ROOTS: &[&str] = &[".cache/uv", ".npm/_cacache", "Library/Caches/pip"];
+/// content store; pip: `~/Library/Caches/pip` (pip's default on macOS);
+/// model caches: `~/.cache/huggingface` and `~/.cache/torch` (the Hugging
+/// Face hub and torch hub defaults).
+pub const HOME_ALLOW_ROOTS: &[&str] = &[
+    ".cache/uv",
+    ".npm/_cacache",
+    "Library/Caches/pip",
+    ".cache/huggingface",
+    ".cache/torch",
+];
+
+/// The root, under the home dir, of the build-target exception: inside it
+/// only an ignored `target/` next to a `Cargo.toml` may be deleted.
+pub const TARGET_ROOT: &str = "code";
+
+/// The one directory name the build-target exception allows.
+const TARGET_DIR: &str = "target";
 
 /// The compiled-in allowlist and denylist, possibly narrowed by config.
 ///
@@ -89,6 +111,9 @@ pub struct Guard {
     core_deny: Vec<PathBuf>,
     /// The home dir, as given and canonicalised: no root may contain it.
     homes: Vec<PathBuf>,
+    /// `~/code`, as given and canonicalised: an allow root at or under one
+    /// of these allows only the build-target exception.
+    target_roots: Vec<PathBuf>,
 }
 
 fn with_canonical(p: PathBuf) -> Vec<PathBuf> {
@@ -136,7 +161,9 @@ impl Guard {
             .flat_map(|d| with_canonical(home.join(d)))
             .collect();
         let scratch = scratch_base.join(format!("claude-{uid}"));
+        let target_roots = with_canonical(home.join(TARGET_ROOT));
         let mut lexical: Vec<PathBuf> = HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)).collect();
+        lexical.push(home.join(TARGET_ROOT));
         if scratch_root_ok(&scratch, uid) {
             lexical.push(scratch);
         }
@@ -155,6 +182,7 @@ impl Guard {
             core_deny: deny.clone(),
             deny,
             homes,
+            target_roots,
         }
     }
 
@@ -164,6 +192,7 @@ impl Guard {
     /// entries are added to the denylist. This can never widen the Guard.
     pub fn narrowed(self, allow_roots: Option<&[PathBuf]>, extra_deny: &[PathBuf]) -> Guard {
         let homes = self.homes;
+        let target_roots = self.target_roots;
         let core_deny = self.core_deny;
         let mut deny = self.deny;
         deny.extend(extra_deny.iter().cloned().flat_map(with_canonical));
@@ -198,6 +227,7 @@ impl Guard {
             deny,
             core_deny,
             homes,
+            target_roots,
         }
     }
 
@@ -258,6 +288,9 @@ impl Guard {
         }
         if real == root {
             return Err(Refusal::AllowRoot);
+        }
+        if self.target_roots.iter().any(|t| root.starts_with(t)) {
+            return build_target(&real, &meta, root);
         }
 
         if meta.file_type().is_symlink() {
@@ -341,6 +374,64 @@ impl Guard {
             .map_err(|source| io_err(freed, source))?;
         Ok(freed)
     }
+}
+
+/// The build-target exception (ADR 0001), for a path `real` (canonical
+/// parent, leaf not followed) strictly inside the `~/code` root `root`.
+/// Anything not named `target` is outside the allowlist, as before.
+fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf, Refusal> {
+    if real.file_name().is_none_or(|n| n != TARGET_DIR) {
+        return Err(Refusal::OutsideAllowlist);
+    }
+    if let Some(g) = real
+        .ancestors()
+        .find(|a| a.file_name().is_some_and(|n| n == ".git"))
+    {
+        return Err(Refusal::ContainsGit(g.to_path_buf()));
+    }
+    if !meta.is_dir() {
+        return Err(Refusal::NotBuildTarget("not a directory"));
+    }
+    let Some(parent) = real.parent() else {
+        return Err(Refusal::OutsideAllowlist);
+    };
+    match fs::symlink_metadata(parent.join("Cargo.toml")) {
+        Ok(m) if m.is_file() => {}
+        _ => return Err(Refusal::NotBuildTarget("no Cargo.toml next to it")),
+    }
+    if let Some(g) = find_git_below(real).map_err(|e| Refusal::Unresolvable(e.to_string()))? {
+        return Err(Refusal::ContainsGit(g));
+    }
+    // Ask git, from the parent, without looking above the root for a repo
+    // and ignoring any GIT_* overrides from the environment.
+    let ceiling = root.parent().unwrap_or(root);
+    let git = |args: &[&str]| {
+        let mut cmd = std::process::Command::new("git");
+        cmd.arg("-C")
+            .arg(parent)
+            .args(["-c", "core.fsmonitor=false"])
+            .args(args);
+        for (k, _) in std::env::vars_os() {
+            if k.to_string_lossy().starts_with("GIT_") {
+                cmd.env_remove(k);
+            }
+        }
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+    };
+    let ignored = git(&["check-ignore", "-q", "--", TARGET_DIR])
+        .map_err(|e| Refusal::Unresolvable(format!("git check-ignore: {e}")))?;
+    if !ignored.status.success() {
+        return Err(Refusal::NotBuildTarget("not ignored by git"));
+    }
+    let tracked = git(&["ls-files", "-z", "--", TARGET_DIR])
+        .map_err(|e| Refusal::Unresolvable(format!("git ls-files: {e}")))?;
+    if !tracked.status.success() || !tracked.stdout.is_empty() {
+        return Err(Refusal::NotBuildTarget("tracked by git"));
+    }
+    Ok(real.to_path_buf())
 }
 
 /// Remove `name` inside the directory `dir`, recursing through directory
