@@ -52,13 +52,20 @@ A command counts as one unit: it is measured by the change in free space whateve
 
 Claude Code keeps one scratch folder per session at `/private/tmp/claude-<uid>/<project-slug>/<session-uuid>/` (the slug is the session's cwd with `/` turned into `-`). Only `<project-slug>/<uuid>` directories whose name is a uuid are candidates; the scratch root, the project-slug dirs and anything else are never deleted, and symlinked slugs or session entries are skipped.
 
-The liveness rule: a session folder is deleted only if all three hold:
+A session folder is deleted only if it is Idle by the In-use check (below) and nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
 
-1. its uuid appears in no running process's full command line (`ps -axww -o pid=,command=`). A live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts;
-2. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use");
-3. nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
+If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and both checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
 
-If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and the three checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
+### The In-use check
+
+One check, shared by every Bucket, decides whether a path is **Idle**. A path is Idle only if all of these hold:
+
+1. no live Claude session holds it or works in it. A session is live when its uuid appears in a running process's full command line (`ps -axww -o pid=,command=`): a live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts. The path is in use if it is, holds or sits inside that session's scratch folder, or if it holds or sits inside the folder the session works in (read from the folder's project slug, matching conservatively);
+2. no process's working directory is inside it (sysinfo);
+3. no cargo-queue slot holder or waiter builds in it or in a folder holding it. Holders are read from `~/.cache/cargo-queue/slot-<n>.lock.who` (`pid <pid> since <date> in <cwd>: cargo <args>`), counted only while that pid runs; waiters are the `perl …/cargo <args>` processes still running the queue script, with their working directory. A build's folders are its working directory plus any `--manifest-path` folder, `--target-dir` and `-C`;
+4. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use").
+
+If any probe fails (the process listing, the cwd listing, an unreadable cargo-queue file, the session folders), the path counts as in use. Buckets run the check when they plan and again right before each deletion.
 
 ### The Guard
 

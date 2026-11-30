@@ -9,6 +9,8 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+mod common;
+
 use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
@@ -133,12 +135,14 @@ impl World {
     /// One real Run at `free` bytes free and time `at`.
     fn run(&self, free: u64, at: SystemTime) -> RunRecord {
         let guard = Guard::builtin(&self.home, &self.home.join("no-scratch"), 501);
+        let in_use = common::quiet_in_use(self.home.join("no-scratch"));
         let runner = Runner {
             config: &self.config,
             probe: &FixedProbe(free),
             clock: &FakeClock(at),
             guard: &guard,
             commands: &NoCommands,
+            in_use: &in_use,
             buckets: vec![],
             log: &self.log,
             lock_path: self.home.join("Library/Logs/claude-janitor/run.lock"),

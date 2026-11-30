@@ -7,6 +7,8 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+mod common;
+
 use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
@@ -138,12 +140,14 @@ impl World {
                 notifier: Box::new(self.notes.clone()),
             });
         let buckets: Vec<Box<dyn Bucket>> = vec![Box::new(bucket)];
+        let in_use = common::quiet_in_use(self.base.join("tmp/claude-501"));
         let runner = Runner {
             config: &self.config,
             probe: &Probe,
             clock: &FakeClock,
             guard: &guard,
             commands: &cmds,
+            in_use: &in_use,
             buckets,
             log: &log,
             lock_path: self.base.join("logs/run.lock"),

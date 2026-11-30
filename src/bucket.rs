@@ -11,12 +11,15 @@ use std::time::SystemTime;
 use crate::command::{CommandRunner, CommandSpec};
 use crate::config::Config;
 use crate::guard::Guard;
+use crate::in_use::InUseCheck;
 
 /// What the Runner hands a Bucket.
 pub struct Ctx<'a> {
     pub config: &'a Config,
     pub guard: &'a Guard,
     pub commands: &'a dyn CommandRunner,
+    /// The shared In-use check; every Bucket asks it before each deletion.
+    pub in_use: &'a InUseCheck<'a>,
     pub now: SystemTime,
 }
 

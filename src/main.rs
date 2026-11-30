@@ -13,13 +13,14 @@ use claude_janitor::command::SystemRunner;
 use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
 use claude_janitor::disk::StatvfsProbe;
 use claude_janitor::guard::{Guard, HOME_ALLOW_ROOTS};
+use claude_janitor::in_use::{CargoQueueFiles, InUseCheck, Lsof, PsTable, SysProcesses};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::{PackageCaches, UvFallback};
 use claude_janitor::report::{format_report, format_unreachable};
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
-use claude_janitor::session_scratch::{Lsof, PsTable, SessionScratch};
+use claude_janitor::session_scratch::SessionScratch;
 use claude_janitor::unreachable::{notice_after_run, NoticeCtx, NoticeStore, PduScan};
 
 #[derive(Parser)]
@@ -69,6 +70,7 @@ struct Paths {
     uv_lock: PathBuf,
     uv_state: PathBuf,
     scratch_base: PathBuf,
+    cargo_queue: PathBuf,
 }
 
 impl Paths {
@@ -84,6 +86,7 @@ impl Paths {
             uv_lock: home.join(".cache/uv/.lock"),
             uv_state: logs.join("uv-skips.json"),
             scratch_base: PathBuf::from("/private/tmp"),
+            cargo_queue: home.join(".cache/cargo-queue"),
         }
     }
 }
@@ -157,6 +160,17 @@ fn real_main() -> Result<ExitCode> {
             let mut bucket_roots: Vec<PathBuf> = builtin.allow_roots().to_vec();
             bucket_roots.extend(HOME_ALLOW_ROOTS.iter().map(|r| paths.home.join(r)));
             let guard = builtin.narrowed(config.allow_roots.as_deref(), &config.extra_deny);
+            let sessions_root = paths.scratch_base.join(format!("claude-{uid}"));
+            let cargo_queue = CargoQueueFiles {
+                dir: paths.cargo_queue.clone(),
+            };
+            let in_use = InUseCheck {
+                procs: &PsTable,
+                open_files: &Lsof,
+                processes: &SysProcesses,
+                cargo_queue: &cargo_queue,
+                sessions_root: sessions_root.clone(),
+            };
             let mut buckets: Vec<Box<dyn Bucket>> = Vec::new();
             for name in &config.buckets {
                 if name == PACKAGE_CACHES {
@@ -169,9 +183,7 @@ fn real_main() -> Result<ExitCode> {
                     ));
                 } else if name == SESSION_SCRATCH {
                     buckets.push(Box::new(SessionScratch {
-                        root: paths.scratch_base.join(format!("claude-{uid}")),
-                        procs: &PsTable,
-                        open_files: &Lsof,
+                        root: sessions_root.clone(),
                     }));
                 }
             }
@@ -184,6 +196,7 @@ fn real_main() -> Result<ExitCode> {
                 clock: &SystemClock,
                 guard: &guard,
                 commands: &SystemRunner,
+                in_use: &in_use,
                 buckets,
                 log: &log,
                 lock_path: paths.lock.clone(),
