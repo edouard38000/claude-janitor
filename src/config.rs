@@ -14,7 +14,13 @@ pub const GB: f64 = 1_000_000_000.0;
 pub const PACKAGE_CACHES: &str = "package-caches";
 pub const SESSION_SCRATCH: &str = "session-scratch";
 pub const WORKTREE_TARGETS: &str = "worktree-targets";
-pub const KNOWN_BUCKETS: &[&str] = &[PACKAGE_CACHES, SESSION_SCRATCH, WORKTREE_TARGETS];
+pub const MODEL_CACHES: &str = "model-caches";
+pub const KNOWN_BUCKETS: &[&str] = &[
+    PACKAGE_CACHES,
+    SESSION_SCRATCH,
+    WORKTREE_TARGETS,
+    MODEL_CACHES,
+];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -35,6 +41,9 @@ pub struct Config {
     /// Notify once after this many Runs in a row skipped `uv cache prune`
     /// because the cache was held by something other than idle uvx servers.
     pub uv_alert_after_runs: u32,
+    /// Hugging Face revisions and torch checkpoints not read for this many
+    /// days are deleted.
+    pub model_max_age_days: u64,
     /// Narrow the compiled-in allowlist to these roots (intersection only).
     pub allow_roots: Option<Vec<PathBuf>>,
     /// Extra directories never to delete from (added to the denylist).
@@ -69,11 +78,13 @@ impl Default for Config {
                 SESSION_SCRATCH.into(),
                 PACKAGE_CACHES.into(),
                 WORKTREE_TARGETS.into(),
+                MODEL_CACHES.into(),
             ],
             command_timeout_secs: 900,
             pip_max_age_days: 30,
             target_max_age_days: 2,
             uv_alert_after_runs: 3,
+            model_max_age_days: 30,
             allow_roots: None,
             extra_deny: Vec::new(),
             programs: Programs::default(),
@@ -131,6 +142,9 @@ impl Config {
         if self.target_max_age_days == 0 {
             bail!("target_max_age_days must be >= 1");
         }
+        if self.model_max_age_days == 0 {
+            bail!("model_max_age_days must be >= 1");
+        }
         if self.uv_alert_after_runs == 0 {
             bail!("uv_alert_after_runs must be >= 1");
         }
@@ -176,11 +190,18 @@ mod tests {
         assert!(c.bucket_enabled(PACKAGE_CACHES));
         assert_eq!(
             c.buckets,
-            vec![SESSION_SCRATCH, PACKAGE_CACHES, WORKTREE_TARGETS]
+            vec![
+                SESSION_SCRATCH,
+                PACKAGE_CACHES,
+                WORKTREE_TARGETS,
+                MODEL_CACHES
+            ]
         );
         assert_eq!(c.pip_max_age_days, 30);
         assert_eq!(c.target_max_age_days, 2);
         assert_eq!(c.uv_alert_after_runs, 3);
+        assert_eq!(c.model_max_age_days, 30);
+        assert_eq!(c.buckets.last().map(String::as_str), Some(MODEL_CACHES));
     }
 
     #[test]
@@ -218,6 +239,7 @@ mod tests {
             "per_run_cap_gb = 0",
             "uv_alert_after_runs = 0",
             "target_max_age_days = 0",
+            "model_max_age_days = 0",
             "buckets = [\"cargo-target\"]",
             "extra_deny = [\"relative/path\"]",
             "[programs]\npip = \"pip\"",

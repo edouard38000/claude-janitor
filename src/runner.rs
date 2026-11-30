@@ -144,8 +144,8 @@ impl Runner<'_> {
                         bytes: 0,
                         free_delta: None,
                         outcome: "failed".into(),
-                        reason: None,
                         detail: Some(format!("{e:#}")),
+                        reason: None,
                     });
                     continue;
                 }
@@ -177,8 +177,8 @@ impl Runner<'_> {
                     bytes: 0,
                     free_delta: None,
                     outcome: String::new(),
-                    reason: action.reason.clone(),
                     detail: None,
+                    reason: action.reason.clone(),
                 };
 
                 if dry_run {

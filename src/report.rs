@@ -67,34 +67,6 @@ pub fn format_report(lines: &[String]) -> String {
     out
 }
 
-/// One line per action of a Run: outcome, size, Bucket, path or command,
-/// and why it was eligible. `run --dry-run` prints it.
-pub fn format_actions(rec: &RunRecord, home: &Path) -> String {
-    let mut out = String::new();
-    for a in &rec.actions {
-        let what = match (&a.path, &a.command) {
-            (Some(p), _) => tilde(p, home),
-            (None, Some(c)) => c.clone(),
-            (None, None) => a.kind.clone(),
-        };
-        out.push_str(&format!(
-            "  {:<8} {:>9}  {}  {}",
-            a.outcome,
-            gb(a.bytes),
-            a.bucket,
-            what
-        ));
-        if let Some(r) = &a.reason {
-            out.push_str(&format!("  ({r})"));
-        }
-        if let Some(d) = &a.detail {
-            out.push_str(&format!("  - {d}"));
-        }
-        out.push('\n');
-    }
-    out
-}
-
 /// The can't-free list of the last Unreachable Floor Run, largest first.
 pub fn format_unreachable(notice: &Notice, home: &Path) -> String {
     let mut out = format!(

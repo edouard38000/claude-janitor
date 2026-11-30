@@ -14,6 +14,7 @@ pub mod guard;
 pub mod in_use;
 pub mod launchd;
 pub mod lock;
+pub mod model_caches;
 pub mod notify;
 pub mod package_caches;
 pub mod report;

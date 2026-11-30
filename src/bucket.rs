@@ -37,8 +37,7 @@ pub struct Action {
     pub kind: ActionKind,
     /// Size on disk for a path action, when known at plan time.
     pub estimate: Option<u64>,
-    /// Why the action is eligible (`pr merged`, `no build for 5 d`), shown
-    /// in the Run log and the dry-run output.
+    /// Why it is eligible (e.g. `not read for 41 d (atime)`), for the Run log.
     pub reason: Option<String>,
 }
 

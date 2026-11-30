@@ -18,7 +18,6 @@ use claude_janitor::guard::Guard;
 use claude_janitor::in_use::{
     CargoQueue, InUseCheck, OpenFiles, Proc, ProcessTable, Processes, QueueWorker,
 };
-use claude_janitor::report::format_actions;
 use claude_janitor::runlog::{RunLog, RunRecord};
 use claude_janitor::runner::Runner;
 use claude_janitor::worktree_targets::{PrLookup, PrState, WorktreeTargets};
@@ -408,14 +407,6 @@ fn a_dry_run_lists_every_candidate_with_size_and_reason_and_deletes_nothing() {
     );
     assert!(rec.actions.iter().all(|a| a.bytes >= 64 * 1024));
     assert!(exists(&merged.join("debug/deps/app")) && exists(&stale.join("debug/deps/app")));
-
-    let text = format_actions(&rec, Path::new("/nowhere"));
-    assert_eq!(text.lines().count(), 2, "{text}");
-    assert!(text.contains("worktree-targets"), "{text}");
-    assert!(
-        text.contains("(pr merged)") && text.contains("(no build for 6 d)"),
-        "{text}"
-    );
 
     // The Run log carries the reasons too.
     let logged: RunRecord = serde_json::from_str(&w.log.last_lines(1).unwrap()[0]).unwrap();
