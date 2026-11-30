@@ -8,18 +8,19 @@ use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 
 use claude_janitor::bucket::Bucket;
-use claude_janitor::clock::SystemClock;
+use claude_janitor::clock::{Clock, SystemClock};
 use claude_janitor::command::SystemRunner;
 use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
 use claude_janitor::disk::StatvfsProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{Guard, HOME_ALLOW_ROOTS};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::PackageCaches;
-use claude_janitor::report::format_report;
+use claude_janitor::report::{format_report, format_unreachable};
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::{Lsof, PsTable, SessionScratch};
+use claude_janitor::unreachable::{notice_after_run, NoticeCtx, NoticeStore, PduScan};
 
 #[derive(Parser)]
 #[command(
@@ -63,6 +64,7 @@ struct Paths {
     config: PathBuf,
     log: PathBuf,
     lock: PathBuf,
+    notice: PathBuf,
     pip_dir: PathBuf,
     scratch_base: PathBuf,
 }
@@ -75,6 +77,7 @@ impl Paths {
             config: home.join(".config/claude-janitor/config.toml"),
             log: logs.join("runs.jsonl"),
             lock: logs.join("run.lock"),
+            notice: logs.join("unreachable.json"),
             pip_dir: home.join("Library/Caches/pip"),
             scratch_base: PathBuf::from("/private/tmp"),
         }
@@ -131,14 +134,25 @@ fn real_main() -> Result<ExitCode> {
                 }
             } else {
                 print!("{}", format_report(&lines));
+                match NoticeStore::new(&paths.notice).load() {
+                    Ok(Some(n)) => print!("{}", format_unreachable(&n, &paths.home)),
+                    Ok(None) => {}
+                    Err(e) => {
+                        eprintln!("claude-janitor: can't read {}: {e}", paths.notice.display())
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Run { dry_run } => {
             let config_path = cli.config.unwrap_or(paths.config.clone());
             let config = Config::load(&config_path, &paths.home)?;
-            let guard = Guard::builtin(&paths.home, &paths.scratch_base, uid)
-                .narrowed(config.allow_roots.as_deref(), &config.extra_deny);
+            let builtin = Guard::builtin(&paths.home, &paths.scratch_base, uid);
+            // Bucket roots: every built-in allow root, as configured and as
+            // spelled under this HOME, so the can't-free scan skips them.
+            let mut bucket_roots: Vec<PathBuf> = builtin.allow_roots().to_vec();
+            bucket_roots.extend(HOME_ALLOW_ROOTS.iter().map(|r| paths.home.join(r)));
+            let guard = builtin.narrowed(config.allow_roots.as_deref(), &config.extra_deny);
             let mut buckets: Vec<Box<dyn Bucket>> = Vec::new();
             for name in &config.buckets {
                 if name == PACKAGE_CACHES {
@@ -180,6 +194,21 @@ fn real_main() -> Result<ExitCode> {
             // A notifier failure never fails the Run.
             if let Err(e) = notify_run(&rec, &Osascript) {
                 eprintln!("claude-janitor: notification failed: {e}");
+            }
+            // End-of-Run hook: the Unreachable Floor notice, at most once a day.
+            let store = NoticeStore::new(&paths.notice);
+            let notice_ctx = NoticeCtx {
+                home: &paths.home,
+                excluded: &bucket_roots,
+                scan: &PduScan,
+                store: &store,
+                notifier: &Osascript,
+                now: SystemClock.now(),
+            };
+            match notice_after_run(&rec, &notice_ctx) {
+                Ok(Some(n)) => print!("{}", format_unreachable(&n, &paths.home)),
+                Ok(None) => {}
+                Err(e) => eprintln!("claude-janitor: Unreachable Floor notice failed: {e}"),
             }
             Ok(if rec.status == STATUS_FAILED {
                 ExitCode::FAILURE

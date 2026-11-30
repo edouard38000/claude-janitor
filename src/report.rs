@@ -1,7 +1,11 @@
-//! `claude-janitor report`: the last N Runs, human-readable.
+//! `claude-janitor report`: the last N Runs, human-readable, then the
+//! can't-free list of the last Unreachable Floor Run.
+
+use std::path::Path;
 
 use crate::config::GB;
 use crate::runlog::RunRecord;
+use crate::unreachable::{tilde, Notice};
 
 fn gb(bytes: u64) -> String {
     format!("{:.1} GB", bytes as f64 / GB)
@@ -59,6 +63,29 @@ pub fn format_report(lines: &[String]) -> String {
             r.stop_reason,
             failed,
         ));
+    }
+    out
+}
+
+/// The can't-free list of the last Unreachable Floor Run, largest first.
+pub fn format_unreachable(notice: &Notice, home: &Path) -> String {
+    let mut out = format!(
+        "\nUnreachable Floor on {}: {} free, Floor {}. Largest folders outside every Bucket (never deleted):\n",
+        notice.date,
+        gb(notice.free),
+        gb(notice.floor),
+    );
+    for d in &notice.dirs {
+        out.push_str(&format!("  {:>9}  {}\n", gb(d.bytes), tilde(&d.path, home)));
+    }
+    if notice.dirs.is_empty() {
+        out.push_str("  (none found)\n");
+    }
+    if !notice.notified {
+        out.push_str("  (no notification was sent)\n");
+    }
+    if let Some(e) = &notice.error {
+        out.push_str(&format!("  ({e})\n"));
     }
     out
 }
