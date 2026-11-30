@@ -10,15 +10,14 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+mod common;
+
 use claude_janitor::bucket::{Action, Bucket, Ctx, Freed};
 use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::Guard;
-use claude_janitor::in_use::{
-    CargoQueue, InUseCheck, OpenFiles, Proc, ProcessTable, Processes, QueueWorker,
-};
 use claude_janitor::lock::RunLock;
 use claude_janitor::package_caches::PackageCaches;
 use claude_janitor::report::format_report;
@@ -44,29 +43,6 @@ impl DiskProbe for FakeProbe {
             self.disk.0.set(v);
         }
         Ok(self.disk.0.get())
-    }
-}
-
-/// Nothing runs: every path is Idle.
-struct Quiet;
-impl ProcessTable for Quiet {
-    fn command_lines(&self) -> io::Result<Vec<String>> {
-        Ok(vec!["1 /sbin/launchd".into()])
-    }
-}
-impl OpenFiles for Quiet {
-    fn in_use(&self, _: &Path) -> bool {
-        false
-    }
-}
-impl Processes for Quiet {
-    fn list(&self) -> io::Result<Vec<Proc>> {
-        Ok(vec![])
-    }
-}
-impl CargoQueue for Quiet {
-    fn workers(&self, _: &[Proc]) -> io::Result<Vec<QueueWorker>> {
-        Ok(vec![])
     }
 }
 
@@ -208,13 +184,7 @@ impl World {
             behaviour: self.behaviour.clone(),
             calls: RefCell::new(Vec::new()),
         };
-        let in_use = InUseCheck {
-            procs: &Quiet,
-            open_files: &Quiet,
-            processes: &Quiet,
-            cargo_queue: &Quiet,
-            sessions_root: self.home.join("no-sessions"),
-        };
+        let in_use = common::quiet_in_use(self.home.join("no-sessions"));
         let runner = Runner {
             config: &self.config,
             probe: &probe,

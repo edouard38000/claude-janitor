@@ -1,32 +1,124 @@
-//! The Package caches Bucket: `uv cache prune` (never `--force`, never
-//! `uv cache clean`), `npm cache verify` (garbage-collects unreferenced
-//! content), and pip cache files older than `pip_max_age_days`, deleted one by
-//! one through the Guard.
+//! The Package caches Bucket: `uv cache prune` (never `uv cache clean`),
+//! `npm cache verify` (garbage-collects unreferenced content), and pip cache
+//! files older than `pip_max_age_days`, deleted one by one through the Guard.
+//!
+//! The uv fallback: when `uv cache prune` reports the cache in use, the lock
+//! holders are looked up (`lsof -t` on the cache lock, then `ps`). If every
+//! holder was started by `uvx` and has been up more than [`UVX_MIN_AGE`],
+//! `uv cache prune --force` runs; otherwise (a real uv install or sync, an
+//! unknown process, or a failed lookup) the prune is skipped as before. After
+//! `uv_alert_after_runs` such skipped Runs in a row, one notification names
+//! the holders; a successful prune resets the count.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use serde::{Deserialize, Serialize};
+
 use crate::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
-use crate::command::CommandSpec;
+use crate::command::{CmdOutput, CommandSpec};
 use crate::config::PACKAGE_CACHES;
 use crate::guard::{allocated, RemoveError};
+use crate::notify::{Notifier, TITLE};
 
 /// What uv prints when another uv process holds the cache, before it waits.
 /// Matched loosely: uv 0.13 says "Cache is currently in-use, waiting for other
 /// uv processes to finish (use `--force` to override)".
 pub const UV_IN_USE: &[&str] = &["in-use", "in use", "waiting for other uv"];
 
+/// A uvx-started lock holder must have been up longer than this before the
+/// fallback forces the prune past it.
+pub const UVX_MIN_AGE: Duration = Duration::from_secs(10 * 60);
+
+/// macOS paths, as the session-scratch Bucket uses (launchd's PATH is minimal).
+pub const LSOF: &str = "/usr/sbin/lsof";
+pub const PS: &str = "/bin/ps";
+
+/// The lock had no live holder by the time it was looked up.
+const NO_HOLDER: &str = "no live lock holder found";
+
 pub struct PackageCaches {
     /// pip's cache dir (`~/Library/Caches/pip` on macOS).
     pub pip_dir: PathBuf,
+    /// The uv fallback; `None` keeps the plain skip on "cache in use".
+    pub uv_fallback: Option<UvFallback>,
+}
+
+/// What the uv fallback needs beyond the Run context.
+pub struct UvFallback {
+    /// uv's cache lock file (`~/.cache/uv/.lock`).
+    pub lock: PathBuf,
+    /// Where the count of skipped Runs in a row is kept between Runs.
+    pub state: PathBuf,
+    pub notifier: Box<dyn Notifier>,
+}
+
+/// One process holding uv's cache lock, as `ps` shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Holder {
+    pub pid: u32,
+    pub uptime: Duration,
+    pub command: String,
+    /// It, or a process it descends from, is `uvx` (or `uv tool run`).
+    pub uvx_started: bool,
+    /// It is a uv process itself, not started as `uvx` (an install or sync).
+    pub real_uv: bool,
+}
+
+impl Holder {
+    fn idle_uvx(&self) -> bool {
+        self.uvx_started && !self.real_uv && self.uptime > UVX_MIN_AGE
+    }
+
+    fn describe(&self) -> String {
+        let mut c: String = self.command.chars().take(80).collect();
+        if c.len() < self.command.len() {
+            c.push('…');
+        }
+        format!("pid {} up {}m: {c}", self.pid, self.uptime.as_secs() / 60)
+    }
+}
+
+/// Kept between Runs in the fallback's state file.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UvSkipState {
+    /// Runs in a row whose uv prune was skipped because the cache was in use.
+    pub skipped_runs: u32,
+    /// The notification for this streak has been sent.
+    pub alerted: bool,
+}
+
+impl UvSkipState {
+    /// A missing or unreadable file starts a fresh count.
+    pub fn load(path: &Path) -> UvSkipState {
+        fs::read_to_string(path)
+            .ok()
+            .and_then(|t| serde_json::from_str(&t).ok())
+            .unwrap_or_default()
+    }
+
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(path, serde_json::to_string(self)?)
+    }
 }
 
 impl PackageCaches {
     pub fn new(pip_dir: impl Into<PathBuf>) -> PackageCaches {
         PackageCaches {
             pip_dir: pip_dir.into(),
+            uv_fallback: None,
         }
+    }
+
+    /// Turn on the uv fallback.
+    pub fn with_uv_fallback(mut self, fallback: UvFallback) -> PackageCaches {
+        self.uv_fallback = Some(fallback);
+        self
     }
 
     fn command(&self, ctx: &Ctx, program: &str, args: &[&str], abort: &[&str]) -> Action {
@@ -92,6 +184,258 @@ fn tail(s: &str) -> String {
     t[start..].to_string()
 }
 
+/// `[[dd-]hh:]mm:ss`, as `ps -o etime` prints it on macOS and Linux.
+pub fn parse_etime(s: &str) -> Option<Duration> {
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<_>>()?;
+    let (h, m, sec) = match parts.as_slice() {
+        [m, s] => (0, *m, *s),
+        [h, m, s] => (*h, *m, *s),
+        _ => return None,
+    };
+    Some(Duration::from_secs(((days * 24 + h) * 60 + m) * 60 + sec))
+}
+
+fn program_name(command: &str) -> &str {
+    let first = command.split_whitespace().next().unwrap_or("");
+    first.rsplit('/').next().unwrap_or(first)
+}
+
+/// `uvx …`, `uv tool uvx …` (what `uvx` runs) or `uv tool run …`.
+fn is_uvx_command(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    let prog = program_name(command);
+    if prog == "uvx" {
+        return true;
+    }
+    words.next();
+    // uv's global flags (`uv --quiet tool run x`) may come before `tool`.
+    let mut words = words.skip_while(|w| w.starts_with('-'));
+    prog == "uv" && words.next() == Some("tool") && matches!(words.next(), Some("uvx" | "run"))
+}
+
+/// One `ps -axww -o pid=,ppid=,etime=,command=` row.
+struct PsRow {
+    ppid: u32,
+    uptime: Duration,
+    command: String,
+}
+
+fn parse_ps(stdout: &str) -> HashMap<u32, PsRow> {
+    let mut rows = HashMap::new();
+    for line in stdout.lines() {
+        let mut it = line.split_whitespace();
+        let (Some(pid), Some(ppid), Some(etime)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(pid), Ok(ppid), Some(uptime)) = (pid.parse(), ppid.parse(), parse_etime(etime))
+        else {
+            continue;
+        };
+        rows.insert(
+            pid,
+            PsRow {
+                ppid,
+                uptime,
+                command: it.collect::<Vec<_>>().join(" "),
+            },
+        );
+    }
+    rows
+}
+
+/// Classify the holders `pids` against the process table `ps`.
+fn holders_from(pids: &[u32], ps: &HashMap<u32, PsRow>) -> Vec<Holder> {
+    pids.iter()
+        .filter_map(|&pid| {
+            let row = ps.get(&pid)?;
+            let prog = program_name(&row.command);
+            let own_uvx = is_uvx_command(&row.command);
+            let real_uv = (prog == "uv" || prog == "uvx") && !own_uvx;
+            let mut uvx_started = own_uvx;
+            let mut cur = row.ppid;
+            // Bounded walk up the parents, in case of a cycle in a bad table.
+            for _ in 0..64 {
+                if uvx_started || cur <= 1 {
+                    break;
+                }
+                let Some(parent) = ps.get(&cur) else { break };
+                uvx_started = is_uvx_command(&parent.command);
+                cur = parent.ppid;
+            }
+            Some(Holder {
+                pid,
+                uptime: row.uptime,
+                command: row.command.clone(),
+                uvx_started,
+                real_uv,
+            })
+        })
+        .collect()
+}
+
+fn describe_all(holders: &[Holder]) -> String {
+    holders
+        .iter()
+        .map(Holder::describe)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+fn command_outcome(spec: &CommandSpec, result: std::io::Result<CmdOutput>) -> Outcome {
+    match result {
+        Err(e) => Outcome::Failed(format!("could not start {}: {e}", spec.program)),
+        Ok(out) if out.aborted_on.is_some() => {
+            Outcome::Skipped("cache in use by another process".into())
+        }
+        Ok(out) if out.timed_out => Outcome::Failed(format!(
+            "timed out after {}s: {}",
+            spec.timeout.as_secs(),
+            tail(&out.stderr)
+        )),
+        Ok(out) if out.status == Some(0) => Outcome::Freed,
+        Ok(out) => Outcome::Failed(format!(
+            "exit {}: {}",
+            out.status
+                .map_or_else(|| "by signal".to_string(), |c| c.to_string()),
+            tail(&out.stderr)
+        )),
+    }
+}
+
+impl PackageCaches {
+    fn is_uv_prune(&self, spec: &CommandSpec, ctx: &Ctx) -> bool {
+        spec.program == ctx.config.programs.uv && spec.args == ["cache", "prune"]
+    }
+
+    /// The processes holding uv's cache lock. `Err` when the lookup failed or
+    /// found no live holder: the caller then skips, never forces.
+    fn lock_holders(&self, fb: &UvFallback, ctx: &Ctx) -> Result<Vec<Holder>, String> {
+        let timeout = Duration::from_secs(60);
+        let run = |program: &str, args: Vec<String>| {
+            ctx.commands.run(&CommandSpec {
+                program: program.into(),
+                args,
+                timeout,
+                abort_on_stderr: Vec::new(),
+            })
+        };
+        let lsof = run(LSOF, vec!["-t".into(), fb.lock.display().to_string()])
+            .map_err(|e| format!("lsof failed: {e}"))?;
+        if lsof.timed_out {
+            return Err("lsof timed out".into());
+        }
+        let pids: Vec<u32> = lsof
+            .stdout
+            .lines()
+            .filter_map(|l| l.trim().parse().ok())
+            .collect();
+        if pids.is_empty() {
+            // lsof exits 1 with no output when nothing has the file open.
+            return Err(NO_HOLDER.into());
+        }
+        let ps = run(
+            PS,
+            vec![
+                "-axww".into(),
+                "-o".into(),
+                "pid=,ppid=,etime=,command=".into(),
+            ],
+        )
+        .map_err(|e| format!("ps failed: {e}"))?;
+        if ps.status != Some(0) {
+            return Err(format!("ps failed: {}", tail(&ps.stderr)));
+        }
+        let holders = holders_from(&pids, &parse_ps(&ps.stdout));
+        if holders.is_empty() {
+            return Err(NO_HOLDER.into());
+        }
+        Ok(holders)
+    }
+
+    /// uv said the cache is in use: force the prune past idle uvx servers, or
+    /// skip and count the skip.
+    fn uv_in_use(&self, spec: &CommandSpec, fb: &UvFallback, ctx: &Ctx) -> Outcome {
+        let holders = self.lock_holders(fb, ctx);
+        if holders.as_ref().err().map(String::as_str) == Some(NO_HOLDER) {
+            // The holder has just let go: try the plain prune once more.
+            let outcome = command_outcome(spec, ctx.commands.run(spec));
+            if outcome == Outcome::Freed {
+                self.record_success(fb);
+                return outcome;
+            }
+        }
+        if let Ok(hs) = &holders {
+            if hs.iter().all(Holder::idle_uvx) {
+                let mut forced = spec.clone();
+                forced.args.push("--force".into());
+                forced.abort_on_stderr.clear();
+                let outcome = match command_outcome(&forced, ctx.commands.run(&forced)) {
+                    Outcome::Failed(d) => Outcome::Failed(format!(
+                        "forced past idle uvx holders ({}): {d}",
+                        describe_all(hs)
+                    )),
+                    o => o,
+                };
+                // A failed force pruned nothing: it counts toward the alert.
+                if outcome == Outcome::Freed {
+                    self.record_success(fb);
+                } else {
+                    self.record_skip(fb, ctx, hs);
+                }
+                return outcome;
+            }
+        }
+        let why = match &holders {
+            Ok(hs) => format!("held by {}", describe_all(hs)),
+            Err(e) => e.clone(),
+        };
+        self.record_skip(fb, ctx, &holders.unwrap_or_default());
+        Outcome::Skipped(format!(
+            "cache in use by another process, not forced: {why}"
+        ))
+    }
+
+    fn record_success(&self, fb: &UvFallback) {
+        let mut st = UvSkipState::load(&fb.state);
+        if st != UvSkipState::default() {
+            st = UvSkipState::default();
+            if let Err(e) = st.save(&fb.state) {
+                eprintln!("claude-janitor: writing {}: {e}", fb.state.display());
+            }
+        }
+    }
+
+    fn record_skip(&self, fb: &UvFallback, ctx: &Ctx, holders: &[Holder]) {
+        let mut st = UvSkipState::load(&fb.state);
+        st.skipped_runs = st.skipped_runs.saturating_add(1);
+        if !st.alerted && st.skipped_runs >= ctx.config.uv_alert_after_runs {
+            let who = if holders.is_empty() {
+                "unknown holders".to_string()
+            } else {
+                describe_all(holders)
+            };
+            let msg = format!(
+                "uv cache prune skipped {} Runs in a row; lock held by {who}",
+                st.skipped_runs
+            );
+            match fb.notifier.notify(TITLE, &msg) {
+                Ok(()) => st.alerted = true,
+                Err(e) => eprintln!("claude-janitor: notification failed: {e}"),
+            }
+        }
+        if let Err(e) = st.save(&fb.state) {
+            eprintln!("claude-janitor: writing {}: {e}", fb.state.display());
+        }
+    }
+}
+
 impl Bucket for PackageCaches {
     fn name(&self) -> &'static str {
         PACKAGE_CACHES
@@ -119,23 +463,16 @@ impl Bucket for PackageCaches {
         match &action.kind {
             ActionKind::Command(spec) => {
                 debug_assert!(!spec.args.iter().any(|a| a == "--force" || a == "clean"));
-                let outcome = match ctx.commands.run(spec) {
-                    Err(e) => Outcome::Failed(format!("could not start {}: {e}", spec.program)),
-                    Ok(out) if out.aborted_on.is_some() => {
-                        Outcome::Skipped("cache in use by another process".into())
+                let outcome = command_outcome(spec, ctx.commands.run(spec));
+                let outcome = match (&self.uv_fallback, outcome) {
+                    (Some(fb), Outcome::Skipped(_)) if self.is_uv_prune(spec, ctx) => {
+                        self.uv_in_use(spec, fb, ctx)
                     }
-                    Ok(out) if out.timed_out => Outcome::Failed(format!(
-                        "timed out after {}s: {}",
-                        spec.timeout.as_secs(),
-                        tail(&out.stderr)
-                    )),
-                    Ok(out) if out.status == Some(0) => Outcome::Freed,
-                    Ok(out) => Outcome::Failed(format!(
-                        "exit {}: {}",
-                        out.status
-                            .map_or_else(|| "by signal".to_string(), |c| c.to_string()),
-                        tail(&out.stderr)
-                    )),
+                    (Some(fb), Outcome::Freed) if self.is_uv_prune(spec, ctx) => {
+                        self.record_success(fb);
+                        Outcome::Freed
+                    }
+                    (_, o) => o,
                 };
                 Freed {
                     bytes: None,
@@ -157,5 +494,81 @@ impl Bucket for PackageCaches {
                 },
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_ps_etime_forms() {
+        assert_eq!(parse_etime("05:07"), Some(Duration::from_secs(307)));
+        assert_eq!(parse_etime("01:00:00"), Some(Duration::from_secs(3600)));
+        assert_eq!(
+            parse_etime("2-03:04:05"),
+            Some(Duration::from_secs(2 * 86400 + 3 * 3600 + 4 * 60 + 5))
+        );
+        for bad in ["", "5", "a:b", "1-2", "1:2:3:4"] {
+            assert_eq!(parse_etime(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn parse_etime_round_trips() {
+        // A cheap exhaustive-ish property: format then parse gives the seconds back.
+        for secs in (0..400_000u64).step_by(997) {
+            let (d, h, m, s) = (secs / 86400, secs / 3600 % 24, secs / 60 % 60, secs % 60);
+            let text = if d > 0 {
+                format!("{d}-{h:02}:{m:02}:{s:02}")
+            } else if h > 0 {
+                format!("{h:02}:{m:02}:{s:02}")
+            } else {
+                format!("{m:02}:{s:02}")
+            };
+            assert_eq!(
+                parse_etime(&text),
+                Some(Duration::from_secs(secs)),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn recognises_uvx_commands() {
+        for c in [
+            "uvx ableton-mcp",
+            "/opt/homebrew/bin/uvx --from x y",
+            "uv tool uvx ableton-mcp",
+            "/Users/e/.local/bin/uv tool run ruff",
+            "uv --quiet --offline tool uvx srv",
+        ] {
+            assert!(is_uvx_command(c), "{c}");
+        }
+        for c in [
+            "uv sync",
+            "uv pip install x",
+            "uv tool install x",
+            "python uvx",
+            "",
+        ] {
+            assert!(!is_uvx_command(c), "{c}");
+        }
+    }
+
+    #[test]
+    fn classifies_holders_through_their_parents() {
+        let table = parse_ps(
+            "1 0 1-00:00:00 /sbin/launchd\n\
+             10 1 30:00 uvx srv\n\
+             11 10 29:00 python srv\n\
+             12 11 28:00 uv pip install x\n\
+             13 1 40:00 python other\n",
+        );
+        let hs = holders_from(&[11, 12, 13, 99], &table);
+        assert_eq!(hs.len(), 3, "pid 99 has exited");
+        assert!(hs[0].idle_uvx());
+        assert!(hs[1].uvx_started && hs[1].real_uv && !hs[1].idle_uvx());
+        assert!(!hs[2].uvx_started && !hs[2].idle_uvx());
     }
 }

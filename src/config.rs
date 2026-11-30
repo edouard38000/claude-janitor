@@ -28,6 +28,9 @@ pub struct Config {
     pub command_timeout_secs: u64,
     /// pip cache files older than this many days are deleted.
     pub pip_max_age_days: u64,
+    /// Notify once after this many Runs in a row skipped `uv cache prune`
+    /// because the cache was held by something other than idle uvx servers.
+    pub uv_alert_after_runs: u32,
     /// Narrow the compiled-in allowlist to these roots (intersection only).
     pub allow_roots: Option<Vec<PathBuf>>,
     /// Extra directories never to delete from (added to the denylist).
@@ -61,6 +64,7 @@ impl Default for Config {
             buckets: vec![PACKAGE_CACHES.into(), SESSION_SCRATCH.into()],
             command_timeout_secs: 900,
             pip_max_age_days: 30,
+            uv_alert_after_runs: 3,
             allow_roots: None,
             extra_deny: Vec::new(),
             programs: Programs::default(),
@@ -115,6 +119,9 @@ impl Config {
         if self.pip_max_age_days == 0 {
             bail!("pip_max_age_days must be >= 1");
         }
+        if self.uv_alert_after_runs == 0 {
+            bail!("uv_alert_after_runs must be >= 1");
+        }
         for b in &self.buckets {
             if !KNOWN_BUCKETS.contains(&b.as_str()) {
                 bail!("unknown bucket {b:?} (known: {KNOWN_BUCKETS:?})");
@@ -157,6 +164,7 @@ mod tests {
         assert!(c.bucket_enabled(PACKAGE_CACHES));
         assert!(c.bucket_enabled(SESSION_SCRATCH));
         assert_eq!(c.pip_max_age_days, 30);
+        assert_eq!(c.uv_alert_after_runs, 3);
     }
 
     #[test]
@@ -170,7 +178,7 @@ mod tests {
     fn partial_file_overrides_and_expands_tilde() {
         let home = Path::new("/Users/e");
         let c = Config::from_toml(
-            "floor_gb = 80\nbuckets = [\"package-caches\"]\nextra_deny = [\"~/.cache/uv/keep\"]\n[programs]\nuv = \"/opt/homebrew/bin/uv\"\n",
+            "floor_gb = 80\nuv_alert_after_runs = 5\nbuckets = [\"package-caches\"]\nextra_deny = [\"~/.cache/uv/keep\"]\n[programs]\nuv = \"/opt/homebrew/bin/uv\"\n",
             home,
         )
         .unwrap();
@@ -180,6 +188,7 @@ mod tests {
         assert_eq!(c.extra_deny, vec![PathBuf::from("/Users/e/.cache/uv/keep")]);
         assert_eq!(c.programs.uv, "/opt/homebrew/bin/uv");
         assert_eq!(c.programs.npm, "npm");
+        assert_eq!(c.uv_alert_after_runs, 5);
     }
 
     #[test]
@@ -190,6 +199,7 @@ mod tests {
             "denylist = []",
             "floor_gb = -1",
             "per_run_cap_gb = 0",
+            "uv_alert_after_runs = 0",
             "buckets = [\"cargo-target\"]",
             "extra_deny = [\"relative/path\"]",
             "[programs]\npip = \"pip\"",
