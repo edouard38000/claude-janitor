@@ -652,3 +652,71 @@ fn model_cache_entries_are_accepted_and_their_roots_refused() {
     f.guard.remove(&snap).unwrap();
     assert!(blob.exists());
 }
+
+#[test]
+fn only_the_repos_own_ignore_rules_count() {
+    let f = fixture();
+    let h = &f.home;
+    // A global excludes file that ignores `target` everywhere, as many Rust
+    // developers have. Every git call in this test binary turns global
+    // config off, so pointing XDG_CONFIG_HOME at it affects only the Guard.
+    let xdg = h.join("xdg");
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    fs::write(xdg.join("git/ignore"), "target\n").unwrap();
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    let plain = crate_repo(&h.join("code/plain"), "");
+    assert_not_target(&f.guard, &plain);
+    // .git/info/exclude is the repo's own and counts.
+    fs::write(h.join("code/plain/.git/info/exclude"), "/target\n").unwrap();
+    assert_case(&f.guard, &plain, Want::Accept);
+}
+
+#[test]
+fn a_tracked_target_in_any_letter_case_is_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let app = h.join("code/app");
+    let target = crate_repo(&app, "/target\n");
+    touch(&app.join("Target/keep.rs"));
+    git(&app, &["add", "Target/keep.rs"]);
+    assert_not_target(&f.guard, &target);
+}
+
+#[test]
+fn a_narrowed_root_inside_a_repo_still_finds_the_repo() {
+    let f = fixture();
+    let h = &f.home;
+    crate_repo(&h.join("code/ws"), "target\n");
+    let member = h.join("code/ws/crates/core");
+    touch(&member.join("Cargo.toml"));
+    fs::create_dir_all(member.join("target")).unwrap();
+    let g = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join("code/ws/crates")]), &[]);
+    assert_case(&g, &member.join("target"), Want::Accept);
+}
+
+#[test]
+fn hugging_face_tokens_and_config_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let token = h.join(".cache/huggingface/token");
+    touch(&token);
+    let stored = h.join(".cache/huggingface/stored_tokens");
+    touch(&stored);
+    let acc = h.join(".cache/huggingface/accelerate/default_config.yaml");
+    touch(&acc);
+    for p in [
+        &token,
+        &stored,
+        &acc,
+        &h.join(".cache/huggingface/accelerate"),
+    ] {
+        assert_case(&f.guard, p, Want::Denylisted);
+    }
+    let g = Guard::builtin(&f.home, &f.home.join("none"), uid());
+    assert!(g.allow_roots().contains(&h.join(".cache/huggingface")));
+    assert!(f.guard.remove(&token).is_err());
+    assert!(token.exists());
+}

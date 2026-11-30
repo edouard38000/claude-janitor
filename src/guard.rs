@@ -91,6 +91,15 @@ pub const HOME_ALLOW_ROOTS: &[&str] = &[
     ".cache/torch",
 ];
 
+/// Files inside an allow root that are not regenerable cache entries: the
+/// Hugging Face login tokens and accelerate config live in its cache dir.
+/// Refused like the denylist, but a root may contain them.
+pub const KEEP_IN_ROOTS: &[&str] = &[
+    ".cache/huggingface/token",
+    ".cache/huggingface/stored_tokens",
+    ".cache/huggingface/accelerate",
+];
+
 /// The root, under the home dir, of the build-target exception: inside it
 /// only an ignored `target/` next to a `Cargo.toml` may be deleted.
 pub const TARGET_ROOT: &str = "code";
@@ -156,10 +165,16 @@ impl Guard {
     /// (`/private/tmp` in production) of user `uid`.
     pub fn builtin(home: &Path, scratch_base: &Path, uid: u32) -> Guard {
         let homes = with_canonical(home.to_path_buf());
-        let deny: Vec<PathBuf> = DENYLIST
+        let core_deny: Vec<PathBuf> = DENYLIST
             .iter()
             .flat_map(|d| with_canonical(home.join(d)))
             .collect();
+        let mut deny = core_deny.clone();
+        deny.extend(
+            KEEP_IN_ROOTS
+                .iter()
+                .flat_map(|d| with_canonical(home.join(d))),
+        );
         let scratch = scratch_base.join(format!("claude-{uid}"));
         let target_roots = with_canonical(home.join(TARGET_ROOT));
         let mut lexical: Vec<PathBuf> = HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)).collect();
@@ -171,7 +186,7 @@ impl Guard {
         for root in lexical {
             let forms = with_canonical(root);
             // If either form of a root is unsafe, the root is dropped whole.
-            if forms.iter().all(|r| safe_root(r, &homes, &deny)) {
+            if forms.iter().all(|r| safe_root(r, &homes, &core_deny)) {
                 allow.extend(forms);
             }
         }
@@ -179,7 +194,7 @@ impl Guard {
         allow.dedup();
         Guard {
             allow,
-            core_deny: deny.clone(),
+            core_deny,
             deny,
             homes,
             target_roots,
@@ -289,8 +304,8 @@ impl Guard {
         if real == root {
             return Err(Refusal::AllowRoot);
         }
-        if self.target_roots.iter().any(|t| root.starts_with(t)) {
-            return build_target(&real, &meta, root);
+        if let Some(code) = self.target_roots.iter().find(|t| root.starts_with(t)) {
+            return build_target(&real, &real_parent, &meta, code);
         }
 
         if meta.file_type().is_symlink() {
@@ -377,11 +392,26 @@ impl Guard {
 }
 
 /// The build-target exception (ADR 0001), for a path `real` (canonical
-/// parent, leaf not followed) strictly inside the `~/code` root `root`.
-/// Anything not named `target` is outside the allowlist, as before.
-fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf, Refusal> {
+/// `parent`, leaf not followed) strictly inside an allow root under `code`
+/// (`~/code`). Anything not named `target` is outside the allowlist, as
+/// before.
+fn build_target(
+    real: &Path,
+    parent: &Path,
+    meta: &fs::Metadata,
+    code: &Path,
+) -> Result<PathBuf, Refusal> {
     if real.file_name().is_none_or(|n| n != TARGET_DIR) {
         return Err(Refusal::OutsideAllowlist);
+    }
+    // The name on disk must be exactly `target`: on a case-insensitive
+    // volume `target` would also open a tracked `Target/`.
+    let on_disk = fs::read_dir(parent)
+        .map_err(|e| Refusal::Unresolvable(e.to_string()))?
+        .filter_map(Result::ok)
+        .any(|e| e.file_name() == TARGET_DIR);
+    if !on_disk {
+        return Err(Refusal::NotBuildTarget("no entry named exactly `target`"));
     }
     if let Some(g) = real
         .ancestors()
@@ -392,9 +422,6 @@ fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf
     if !meta.is_dir() {
         return Err(Refusal::NotBuildTarget("not a directory"));
     }
-    let Some(parent) = real.parent() else {
-        return Err(Refusal::OutsideAllowlist);
-    };
     match fs::symlink_metadata(parent.join("Cargo.toml")) {
         Ok(m) if m.is_file() => {}
         _ => return Err(Refusal::NotBuildTarget("no Cargo.toml next to it")),
@@ -402,14 +429,22 @@ fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf
     if let Some(g) = find_git_below(real).map_err(|e| Refusal::Unresolvable(e.to_string()))? {
         return Err(Refusal::ContainsGit(g));
     }
-    // Ask git, from the parent, without looking above the root for a repo
-    // and ignoring any GIT_* overrides from the environment.
-    let ceiling = root.parent().unwrap_or(root);
+    // Ask git, from the parent, without looking above ~/code for a repo,
+    // ignoring any GIT_* overrides from the environment and the user's
+    // global and system config: "ignored" means ignored by the repo itself
+    // (its .gitignore files and .git/info/exclude), never by a global
+    // excludes file.
+    let ceiling = code.parent().unwrap_or(code);
     let git = |args: &[&str]| {
         let mut cmd = std::process::Command::new("git");
         cmd.arg("-C")
             .arg(parent)
-            .args(["-c", "core.fsmonitor=false"])
+            .args([
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "core.excludesFile=/dev/null",
+            ])
             .args(args);
         for (k, _) in std::env::vars_os() {
             if k.to_string_lossy().starts_with("GIT_") {
@@ -417,6 +452,8 @@ fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf
             }
         }
         cmd.env("GIT_CEILING_DIRECTORIES", ceiling)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -426,7 +463,7 @@ fn build_target(real: &Path, meta: &fs::Metadata, root: &Path) -> Result<PathBuf
     if !ignored.status.success() {
         return Err(Refusal::NotBuildTarget("not ignored by git"));
     }
-    let tracked = git(&["ls-files", "-z", "--", TARGET_DIR])
+    let tracked = git(&["ls-files", "-z", "--", ":(icase)target"])
         .map_err(|e| Refusal::Unresolvable(format!("git ls-files: {e}")))?;
     if !tracked.status.success() || !tracked.stdout.is_empty() {
         return Err(Refusal::NotBuildTarget("tracked by git"));

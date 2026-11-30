@@ -58,12 +58,12 @@ If the process listing fails, nothing is deleted from this Bucket that Run. Idle
 
 Every path deletion goes through the Guard, which refuses:
 
-- anything under `~/Movies`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents` (iCloud) and `~/.claude/projects`;
+- anything under `~/Movies`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents` (iCloud), `~/.claude/projects` and the Hugging Face login and config files in its cache (`~/.cache/huggingface/token`, `stored_tokens`, `accelerate`);
 - anything outside the allowlisted roots `~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`, `~/.cache/huggingface`, `~/.cache/torch`, `/private/tmp/claude-<uid>` and `~/code`, and those roots themselves;
 - paths that leave their root through a symlink (parent directories are canonicalised first; removal never follows symlinks);
 - any directory that contains `.git` at any depth, or that sits inside one that does, with one exception (ADR 0001).
 
-The exception is the only thing `~/code` allows: a directory named `target`, not a symlink, that sits next to a `Cargo.toml` file, is ignored by git (`git check-ignore`), has no file tracked by git (`git ls-files`) and contains no `.git` at any depth. Git is asked from the crate's directory and never looks above `~/code` for a repository. Everything else under `~/code` (sources, `.git`, a worktree, files inside a `target/`, `~/code` itself) is refused, so the janitor can delete a build's `target/` but never a worktree.
+The exception is the only thing `~/code` allows: a directory named `target`, not a symlink, that sits next to a `Cargo.toml` file, is ignored by the repo's own `.gitignore` files or `.git/info/exclude` (`git check-ignore`, with the user's global and system git config and excludes file turned off), has no file tracked by git under any letter case (`git ls-files`) and contains no `.git` at any depth. Its name on disk must be exactly `target`, so a tracked `Target/` on a case-insensitive volume can't pass. Git is asked from the crate's directory and never looks above `~/code` for a repository. Everything else under `~/code` (sources, `.git`, a worktree, files inside a `target/`, `~/code` itself) is refused, so the janitor can delete a build's `target/` but never a worktree.
 
 A root that is, or resolves through a symlink to, `/`, the home dir or an ancestor of it, or a denylisted dir (or an ancestor of one) is dropped. The scratch root must be a real directory owned by the user. Removal goes through directory file descriptors opened with `O_NOFOLLOW`, so a directory swapped for a symlink mid-removal can't redirect it, and it never crosses into another filesystem. Bytes are counted as allocated blocks; a file with other hard links counts 0.
 
