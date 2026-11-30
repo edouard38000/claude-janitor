@@ -37,6 +37,8 @@ pub struct Action {
     pub kind: ActionKind,
     /// Size on disk for a path action, when known at plan time.
     pub estimate: Option<u64>,
+    /// Why it is eligible (e.g. `not read for 41 d (atime)`), for the Run log.
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
