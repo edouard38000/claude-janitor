@@ -369,6 +369,44 @@ fn the_last_revision_takes_the_whole_repo() {
 }
 
 #[test]
+fn a_download_in_progress_keeps_the_last_revision_and_its_repo() {
+    let w = World::new();
+    let repo = w.hub.join("models--org--big");
+    w.blob(&repo, "x", 10_000, 45, 45);
+    w.revision(&repo, OLD, &[("w.bin", "x")], &["main"], 45);
+    // A new revision is downloading: its blob is open, no snapshot yet.
+    let partial = repo.join("blobs/y.incomplete");
+    fs::write(&partial, vec![1u8; 4096]).unwrap();
+    let open = Open([partial.clone()].into_iter().collect());
+    let rec = w.run_with(&Ps(true), &open, &Procs::none(), true, false);
+    assert!(rec.actions.is_empty(), "{:?}", rec.actions);
+    assert!(exists(&partial) && exists(&repo.join("snapshots").join(OLD)));
+}
+
+#[test]
+fn a_file_open_in_a_shared_blob_store_keeps_the_revision() {
+    let w = World::new();
+    let repo = w.hub.join("models--org--xet");
+    // `<repo>/blobs/h` is a link into the hub's shared `blobs/ab/<hash>`.
+    let store = w.hub.join("blobs/ab");
+    fs::create_dir_all(&store).unwrap();
+    let real = store.join("abcdef");
+    fs::write(&real, vec![2u8; 4096]).unwrap();
+    set_times(&real, w.ago(50), w.ago(50));
+    fs::create_dir_all(repo.join("blobs")).unwrap();
+    symlink("../../blobs/ab/abcdef", repo.join("blobs/h")).unwrap();
+    w.revision(&repo, OLD, &[("m.bin", "h")], &["main"], 50);
+    let open = Open([real.clone()].into_iter().collect());
+    let rec = w.run_with(&Ps(true), &open, &Procs::none(), true, false);
+    assert!(rec.actions.is_empty(), "{:?}", rec.actions);
+    // Idle: the repo goes, the shared store is never touched.
+    let rec = w.run(false);
+    assert_eq!(rec.actions.len(), 1, "{:?}", rec.actions);
+    assert_eq!(rec.actions[0].outcome, "freed");
+    assert!(!exists(&repo) && exists(&real));
+}
+
+#[test]
 fn two_old_revisions_sharing_a_blob_both_go() {
     let w = World::new();
     let repo = w.hub.join("models--org--bert");

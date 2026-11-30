@@ -202,14 +202,30 @@ fn walk_snapshot(dir: &Path, blobs: &Path, how: LastRead, rev: &mut Revision) ->
 
 /// `None` if the revision, every file it resolves to and its snapshot folder
 /// are Idle; otherwise why it is kept.
-fn revision_in_use(rev: &Revision, scan: &InUseScan) -> Option<String> {
-    if let Some(why) = scan.keep_reason(&rev.dir) {
-        return Some(why);
+///
+/// To keep it to a few `lsof` calls however many files a revision has, the
+/// check covers folders: the snapshot, the repo's whole `blobs/` (so a file
+/// open in any blob of the repo keeps the revision), and the folder of each
+/// file a link resolves to outside `blobs/` (a shared blob store).
+fn revision_in_use(rev: &Revision, repo: &Path, scan: &InUseScan) -> Option<String> {
+    let blobs = repo.join("blobs");
+    let blobs_real = fs::canonicalize(&blobs).unwrap_or_else(|_| blobs.clone());
+    let mut dirs = vec![rev.dir.clone()];
+    if is_dir_no_follow(&blobs) {
+        dirs.push(blobs);
     }
-    rev.targets
-        .iter()
-        .filter(|t| t.exists())
-        .find_map(|t| scan.keep_reason(t))
+    let mut outside: BTreeSet<PathBuf> = BTreeSet::new();
+    for t in &rev.targets {
+        if let Ok(real) = fs::canonicalize(t) {
+            if !real.starts_with(&blobs_real) {
+                if let Some(parent) = real.parent() {
+                    outside.insert(parent.to_path_buf());
+                }
+            }
+        }
+    }
+    dirs.extend(outside);
+    dirs.iter().find_map(|d| scan.keep_reason(d))
 }
 
 /// The refs files (`<repo>/refs/**`) that name `rev`.
@@ -310,7 +326,7 @@ impl ModelCaches {
             };
             let (mut going, kept): (Vec<&Revision>, Vec<&Revision>) = revs
                 .iter()
-                .partition(|r| r.last_read < cutoff && revision_in_use(r, scan).is_none());
+                .partition(|r| r.last_read < cutoff && revision_in_use(r, &repo, scan).is_none());
             going.sort_by(|a, b| (a.last_read, &a.rev).cmp(&(b.last_read, &b.rev)));
             // Blobs a later deletion still needs: kept revisions, and the
             // ones planned after this one.
@@ -320,6 +336,16 @@ impl ModelCaches {
                     .chain(&going[i + 1..])
                     .flat_map(|o| &o.blobs)
                     .collect();
+                if kept.is_empty() && i + 1 == going.len() {
+                    // The repo's last revision takes the whole repo folder.
+                    out.push(Candidate {
+                        last_read: r.last_read,
+                        path: r.dir.clone(),
+                        estimate: ctx.guard.size_on_disk(&repo).ok(),
+                        reason: self.reason(ctx, r.last_read, how),
+                    });
+                    continue;
+                }
                 let mut estimate = ctx.guard.size_on_disk(&r.dir).ok();
                 for b in r.blobs.iter().filter(|b| !others.contains(b)) {
                     estimate = match (estimate, ctx.guard.size_on_disk(b)) {
@@ -403,12 +429,17 @@ impl ModelCaches {
             Ok(s) => s,
             Err(e) => return skipped(format!("could not list processes: {e}")),
         };
-        if let Some(why) = revision_in_use(this, &scan) {
+        if let Some(why) = revision_in_use(this, repo, &scan) {
             return skipped(why);
         }
         let others: Vec<&Revision> = revs.iter().filter(|r| r.rev != rev).collect();
         if others.is_empty() {
-            // The repo's last revision: the whole repo folder goes.
+            // The repo's last revision: the whole repo folder goes, unless
+            // anything in it is in use (a download writes
+            // `blobs/<hash>.incomplete` before its snapshot exists).
+            if let Some(why) = scan.keep_reason(repo) {
+                return skipped(why);
+            }
             return remove_all(ctx, &[repo.to_path_buf()]);
         }
         let shared: BTreeSet<&PathBuf> = others.iter().flat_map(|o| &o.blobs).collect();
