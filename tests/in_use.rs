@@ -233,11 +233,7 @@ fn a_new_format_slot_holder_keeps_its_dir_and_leaves_others_idle() {
         ),
     )
     .unwrap();
-    let cargo = proc(
-        73117,
-        &f.base,
-        &["/x/cargo", "build", "--bins", "--release"],
-    );
+    let cargo = proc(73117, &f.wt, &["/x/cargo", "build", "--bins", "--release"]);
     let parent = proc(
         61442,
         &f.wt,
@@ -263,7 +259,11 @@ fn a_new_format_slot_holder_keeps_its_dir_and_leaves_others_idle() {
     );
     // Either pid alone keeps the holder live.
     assert!(f.with_queue(vec![cargo], &queue, &f.target).is_some());
-    let parent_only = proc(61442, &f.base, &["/usr/bin/perl", "/x/sleep.pl"]);
+    let parent_only = proc(
+        61442,
+        &f.base.join("elsewhere"),
+        &["/usr/bin/perl", "/x/sleep.pl"],
+    );
     let why = f.with_queue(vec![parent_only], &queue, &f.target).unwrap();
     assert!(why.contains("slot holder 61442"), "{why}");
     // Both gone: a stale file.
