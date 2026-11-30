@@ -11,7 +11,18 @@
 //! deletion), along with the refs pointing at it and its `trees/<rev>.json`
 //! and `.no_exist/<rev>`. When it is the repo's last revision the whole repo
 //! folder goes. A blob that is itself a symlink out of the repo is removed as
-//! a link only; what it points at is never touched.
+//! a link only.
+//!
+//! **Shared blob store** (`hub/blobs/<xx>/<sha256>`): some tools (mlx-audio
+//! through huggingface_hub with hf_xet) keep one content-addressed store for
+//! the whole hub, and a repo's `blobs/<hash>` is a symlink into it. A store
+//! blob goes, with its `.lock` and `.refs` sidecars, when no symlink anywhere
+//! under the hub resolves to it any more: either because the revisions
+//! planned before it in the same Run delete its last links (`last link goes
+//! with <repo>/snapshots/<rev>`), or because nothing links to it already and
+//! it is past the age (`orphan, not read for N d`). Links are counted again
+//! with a fresh walk of the hub right before each deletion, and a store blob
+//! whose blob, `.lock` or `.refs` is in use stays whole.
 //!
 //! **torch hub** (`~/.cache/torch/hub/checkpoints`): each regular file is a
 //! checkpoint, deleted on its own.
@@ -29,9 +40,10 @@
 //! its revision), when planned and again, with a fresh scan, right before it
 //! is deleted. Deletions go through the Guard.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -118,12 +130,78 @@ struct Revision {
     last_read: SystemTime,
 }
 
-/// A planned deletion and the date it was last read.
+/// A planned deletion.
 struct Candidate {
-    last_read: SystemTime,
+    /// Plan order: last read, then path; a store blob freed by revisions
+    /// takes the key of the last of them, with `1` to come right after it.
+    key: (SystemTime, PathBuf, u8),
     path: PathBuf,
     estimate: Option<u64>,
     reason: String,
+    /// Path prefixes whose symlinks this deletion removes (a revision's
+    /// snapshot folder and own blobs, or its whole repo).
+    drops: Vec<PathBuf>,
+}
+
+/// Sidecar files of a store blob, deleted with it.
+const STORE_SIDECARS: &[&str] = &["refs", "lock"];
+
+/// The `.refs` and `.lock` sidecar paths of a store blob.
+fn sidecars(blob: &Path) -> Vec<PathBuf> {
+    STORE_SIDECARS
+        .iter()
+        .map(|ext| {
+            let mut name = blob.as_os_str().to_os_string();
+            name.push(".");
+            name.push(ext);
+            PathBuf::from(name)
+        })
+        .collect()
+}
+
+/// Whether `name` looks like a content hash (hex digits only).
+fn is_hash(name: &str) -> bool {
+    !name.is_empty() && name.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Every symlink under `hub` (the store included, symlinked folders never
+/// followed) that resolves into `store`, keyed by the store blob it
+/// resolves to. A link counts if either its lexical target or its fully
+/// resolved target lands in the store, so a chain (snapshot link -> repo
+/// blob link -> store blob) counts too. Any folder that can't be read makes
+/// the walk fail: a link might hide there.
+fn store_links(hub: &Path, store: &Path) -> io::Result<BTreeMap<PathBuf, BTreeSet<PathBuf>>> {
+    let store_real = fs::canonicalize(store).ok();
+    let mut out: BTreeMap<PathBuf, BTreeSet<PathBuf>> = BTreeMap::new();
+    let mut stack = vec![hub.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ft = entry.file_type()?;
+            if ft.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !ft.is_symlink() {
+                continue;
+            }
+            let lexical = normalize(&dir.join(fs::read_link(&path)?));
+            let mut keys = Vec::new();
+            if lexical.starts_with(store) {
+                keys.push(lexical);
+            }
+            if let (Some(real_store), Ok(real)) = (&store_real, fs::canonicalize(&path)) {
+                if let Ok(rel) = real.strip_prefix(real_store) {
+                    keys.push(store.join(rel));
+                }
+            }
+            for k in keys {
+                out.entry(k).or_default().insert(path.clone());
+            }
+        }
+    }
+    Ok(out)
 }
 
 fn is_dir_no_follow(p: &Path) -> bool {
@@ -339,15 +417,18 @@ impl ModelCaches {
                 if kept.is_empty() && i + 1 == going.len() {
                     // The repo's last revision takes the whole repo folder.
                     out.push(Candidate {
-                        last_read: r.last_read,
+                        key: (r.last_read, r.dir.clone(), 0),
                         path: r.dir.clone(),
                         estimate: ctx.guard.size_on_disk(&repo).ok(),
                         reason: self.reason(ctx, r.last_read, how),
+                        drops: vec![repo.clone()],
                     });
                     continue;
                 }
                 let mut estimate = ctx.guard.size_on_disk(&r.dir).ok();
+                let mut drops = vec![r.dir.clone()];
                 for b in r.blobs.iter().filter(|b| !others.contains(b)) {
+                    drops.push(b.clone());
                     estimate = match (estimate, ctx.guard.size_on_disk(b)) {
                         (Some(e), Ok(s)) => Some(e + s),
                         // A blob already gone counts nothing.
@@ -356,14 +437,172 @@ impl ModelCaches {
                     };
                 }
                 out.push(Candidate {
-                    last_read: r.last_read,
+                    key: (r.last_read, r.dir.clone(), 0),
                     path: r.dir.clone(),
                     estimate,
                     reason: self.reason(ctx, r.last_read, how),
+                    drops,
                 });
             }
         }
         Ok(())
+    }
+
+    /// `<hub>/blobs`, the shared blob store.
+    fn store(&self) -> PathBuf {
+        self.hf_hub.join("blobs")
+    }
+
+    /// Whether `path` is a store blob `<hub>/blobs/<xx>/<hash>`.
+    fn is_store_blob(&self, path: &Path) -> bool {
+        let store = self.store();
+        path.parent().and_then(Path::parent) == Some(store.as_path())
+            && path
+                .file_name()
+                .is_some_and(|n| is_hash(&n.to_string_lossy()))
+    }
+
+    /// Every store blob, sorted. A store that can't be read whole fails.
+    fn store_blobs(&self) -> io::Result<Vec<PathBuf>> {
+        let mut out = Vec::new();
+        for shard in fs::read_dir(self.store())? {
+            let shard = shard?;
+            if !shard.file_type()?.is_dir() {
+                continue;
+            }
+            for e in fs::read_dir(shard.path())? {
+                let e = e?;
+                let path = e.path();
+                if e.file_type()?.is_file() && self.is_store_blob(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Store blobs no link will point to once the `planned` deletions are
+    /// done (each planned right after the last of them), and orphans no
+    /// link points to now. Both must be past the age and Idle, sidecars
+    /// included. If the hub or the store can't be read whole, no store blob
+    /// is planned.
+    fn store_candidates(
+        &self,
+        ctx: &Ctx,
+        scan: &InUseScan,
+        planned: &[Candidate],
+        out: &mut Vec<Candidate>,
+    ) {
+        let store = self.store();
+        if !is_dir_no_follow(&store) {
+            return;
+        }
+        let how = self.how(&self.hf_hub);
+        let cutoff = self.cutoff(ctx);
+        let (Ok(links), Ok(blobs)) = (store_links(&self.hf_hub, &store), self.store_blobs()) else {
+            return;
+        };
+        'blobs: for blob in blobs {
+            let Ok(meta) = fs::symlink_metadata(&blob) else {
+                continue;
+            };
+            // A hard-linked blob frees nothing: another name holds it.
+            let Ok(last_read) = how.of(&meta) else {
+                continue;
+            };
+            if last_read >= cutoff || meta.nlink() > 1 {
+                continue;
+            }
+            let age = self.reason(ctx, last_read, how);
+            let (key, reason) = match links.get(&blob) {
+                None => ((last_read, blob.clone(), 0), format!("orphan, {age}")),
+                Some(ls) => {
+                    // Every link must go with a planned deletion; the blob
+                    // follows the last of them.
+                    let mut last: Option<&Candidate> = None;
+                    for l in ls {
+                        let Some(c) = planned
+                            .iter()
+                            .find(|c| c.drops.iter().any(|d| l.starts_with(d)))
+                        else {
+                            continue 'blobs;
+                        };
+                        if last.is_none_or(|x| c.key > x.key) {
+                            last = Some(c);
+                        }
+                    }
+                    let Some(c) = last else { continue };
+                    let by = c.path.strip_prefix(&self.hf_hub).unwrap_or(&c.path);
+                    (
+                        (c.key.0, c.key.1.clone(), 1),
+                        format!("last link goes with {}, {age}", by.display()),
+                    )
+                }
+            };
+            // In use last: each probe of a file is an `lsof` call.
+            let mut paths = vec![blob.clone()];
+            paths.extend(
+                sidecars(&blob)
+                    .into_iter()
+                    .filter(|p| fs::symlink_metadata(p).is_ok()),
+            );
+            if paths.iter().any(|p| scan.keep_reason(p).is_some()) {
+                continue;
+            }
+            let estimate = paths
+                .iter()
+                .map(|p| ctx.guard.size_on_disk(p).ok())
+                .sum::<Option<u64>>();
+            out.push(Candidate {
+                key,
+                path: blob,
+                estimate,
+                reason,
+                drops: Vec::new(),
+            });
+        }
+    }
+
+    /// Delete a store blob and its sidecars once no link points to it,
+    /// counted with a fresh walk of the hub, and none of them is in use.
+    fn apply_store_blob(&self, blob: &Path, ctx: &Ctx) -> Freed {
+        let how = self.how(&self.hf_hub);
+        let last_read = match fs::symlink_metadata(blob) {
+            Ok(m) if m.is_file() && m.nlink() > 1 => {
+                return skipped("hard-linked: another name holds it".into())
+            }
+            Ok(m) if m.is_file() => how.of(&m),
+            Ok(_) => return skipped("not a store blob".into()),
+            Err(e) => return skipped(format!("could not read it: {e}")),
+        };
+        match last_read {
+            Ok(t) if t < self.cutoff(ctx) => {}
+            Ok(_) => return skipped("read since the plan".into()),
+            Err(e) => return skipped(format!("could not read its dates: {e}")),
+        }
+        match store_links(&self.hf_hub, &self.store()) {
+            Err(e) => return skipped(format!("could not count its links: {e}")),
+            Ok(links) => {
+                if let Some(l) = links.get(blob).and_then(|ls| ls.iter().next()) {
+                    return skipped(format!("still linked from {}", l.display()));
+                }
+            }
+        }
+        let scan = match ctx.in_use.scan() {
+            Ok(s) => s,
+            Err(e) => return skipped(format!("could not list processes: {e}")),
+        };
+        let mut paths = vec![blob.to_path_buf()];
+        paths.extend(
+            sidecars(blob)
+                .into_iter()
+                .filter(|p| fs::symlink_metadata(p).is_ok()),
+        );
+        if let Some(why) = paths.iter().find_map(|p| scan.keep_reason(p)) {
+            return skipped(why);
+        }
+        remove_all(ctx, &paths)
     }
 
     fn torch_candidates(&self, ctx: &Ctx, scan: &InUseScan, out: &mut Vec<Candidate>) {
@@ -387,10 +626,11 @@ impl ModelCaches {
                 continue;
             }
             out.push(Candidate {
-                last_read,
+                key: (last_read, path.clone(), 0),
                 estimate: ctx.guard.size_on_disk(&path).ok(),
                 reason: self.reason(ctx, last_read, how),
                 path,
+                drops: Vec::new(),
             });
         }
     }
@@ -506,8 +746,9 @@ impl Bucket for ModelCaches {
         MODEL_CACHES
     }
 
-    /// Idle revisions and checkpoints not read for `model_max_age_days`,
-    /// least recently read first.
+    /// Idle revisions, store blobs and checkpoints not read for
+    /// `model_max_age_days`, least recently read first; a store blob freed
+    /// by revisions comes right after the last of them.
     fn plan(&self, ctx: &Ctx) -> anyhow::Result<Vec<Action>> {
         let hf = self.hf_hub.exists();
         let torch = self.torch_checkpoints.exists();
@@ -521,11 +762,14 @@ impl Bucket for ModelCaches {
         let mut found = Vec::new();
         if hf {
             self.hf_candidates(ctx, &scan, &mut found)?;
+            let mut blobs = Vec::new();
+            self.store_candidates(ctx, &scan, &found, &mut blobs);
+            found.extend(blobs);
         }
         if torch {
             self.torch_candidates(ctx, &scan, &mut found);
         }
-        found.sort_by(|a, b| (a.last_read, &a.path).cmp(&(b.last_read, &b.path)));
+        found.sort_by(|a, b| (&a.key, &a.path).cmp(&(&b.key, &b.path)));
         Ok(found
             .into_iter()
             .map(|c| Action {
@@ -544,7 +788,9 @@ impl Bucket for ModelCaches {
                 outcome: Outcome::Failed("model-caches has no commands".into()),
             };
         };
-        if let Some((repo, rev)) = self.revision_of(path) {
+        if self.is_store_blob(path) {
+            self.apply_store_blob(path, ctx)
+        } else if let Some((repo, rev)) = self.revision_of(path) {
             self.apply_revision(repo, &rev, ctx)
         } else if path.parent() == Some(self.torch_checkpoints.as_path()) {
             self.apply_checkpoint(path, ctx)

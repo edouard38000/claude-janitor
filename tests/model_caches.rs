@@ -218,6 +218,32 @@ impl World {
         repo
     }
 
+    /// A store blob `<hub>/blobs/<hash[..2]>/<hash>` of `size` bytes with its
+    /// `.lock` and `.refs` sidecars, last read `days` ago.
+    fn store_blob(&self, hash: &str, size: usize, days: u64) -> PathBuf {
+        let p = self.hub.join("blobs").join(&hash[..2]).join(hash);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, vec![7u8; size]).unwrap();
+        fs::write(p.with_extension("lock"), "").unwrap();
+        fs::write(p.with_extension("refs"), "models--x/blobs/y\n").unwrap();
+        set_times(&p, self.ago(days), self.ago(days));
+        p
+    }
+
+    /// A repo whose one revision's `w.bin` resolves, through its own
+    /// `blobs/<link>` symlink, to the store blob `hash`.
+    fn store_repo(&self, name: &str, hash: &str, days: u64) -> PathBuf {
+        let repo = self.hub.join(name);
+        fs::create_dir_all(repo.join("blobs")).unwrap();
+        symlink(
+            format!("../../blobs/{}/{hash}", &hash[..2]),
+            repo.join("blobs/link"),
+        )
+        .unwrap();
+        self.revision(&repo, OLD, &[("w.bin", "link")], &["main"], days);
+        repo
+    }
+
     fn run_with(
         &self,
         ps: &Ps,
@@ -399,11 +425,216 @@ fn a_file_open_in_a_shared_blob_store_keeps_the_revision() {
     let open = Open([real.clone()].into_iter().collect());
     let rec = w.run_with(&Ps(true), &open, &Procs::none(), true, false);
     assert!(rec.actions.is_empty(), "{:?}", rec.actions);
-    // Idle: the repo goes, the shared store is never touched.
+    assert!(exists(&repo) && exists(&real));
+    // Idle: the repo goes, then the store blob it was the last link to.
+    let rec = w.run(false);
+    assert_eq!(rec.actions.len(), 2, "{:?}", rec.actions);
+    assert!(rec.actions.iter().all(|a| a.outcome == "freed"));
+    assert!(!exists(&repo) && !exists(&real));
+}
+
+const H1: &str = "aa11111111111111111111111111111111111111111111111111111111111111";
+const H2: &str = "bb22222222222222222222222222222222222222222222222222222222222222";
+const H3: &str = "cc33333333333333333333333333333333333333333333333333333333333333";
+
+#[test]
+fn a_store_blob_two_repos_link_stays_until_both_go() {
+    // One repo old, the other read yesterday: the old revision goes, the
+    // store blob stays for the kept repo.
+    let w = World::new();
+    let blob = w.store_blob(H1, 100_000, 60);
+    let a = w.store_repo("models--org--a", H1, 60);
+    let b = w.store_repo("models--org--b", H1, 1);
     let rec = w.run(false);
     assert_eq!(rec.actions.len(), 1, "{:?}", rec.actions);
     assert_eq!(rec.actions[0].outcome, "freed");
-    assert!(!exists(&repo) && exists(&real));
+    assert!(!exists(&a) && exists(&b));
+    assert!(exists(&blob) && exists(&blob.with_extension("lock")));
+    assert_eq!(
+        fs::read(b.join("snapshots").join(OLD).join("w.bin"))
+            .unwrap()
+            .len(),
+        100_000
+    );
+
+    // Both old: both repos go, then the store blob and its sidecars.
+    let w = World::new();
+    let blob = w.store_blob(H1, 100_000, 60);
+    let a = w.store_repo("models--org--a", H1, 60);
+    let b = w.store_repo("models--org--b", H1, 50);
+    let rec = w.run(false);
+    let paths: Vec<PathBuf> = rec
+        .actions
+        .iter()
+        .map(|a| a.path.clone().unwrap())
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            a.join("snapshots").join(OLD),
+            b.join("snapshots").join(OLD),
+            blob.clone()
+        ]
+    );
+    assert!(
+        rec.actions.iter().all(|a| a.outcome == "freed"),
+        "{:?}",
+        rec.actions
+    );
+    assert!(rec.actions[2].bytes >= 100_000, "{:?}", rec.actions[2]);
+    assert!(!exists(&a) && !exists(&b) && !exists(&blob));
+    assert!(!exists(&blob.with_extension("lock")) && !exists(&blob.with_extension("refs")));
+    assert!(
+        exists(&w.hub.join("blobs")),
+        "the store folder itself stays"
+    );
+}
+
+#[test]
+fn a_revision_going_from_a_kept_repo_frees_only_its_own_store_blobs() {
+    let w = World::new();
+    let x = w.store_blob(H1, 60_000, 60);
+    let y = w.store_blob(H2, 40_000, 60);
+    let repo = w.hub.join("models--org--two");
+    fs::create_dir_all(repo.join("blobs")).unwrap();
+    symlink(format!("../../blobs/aa/{H1}"), repo.join("blobs/l1")).unwrap();
+    symlink(format!("../../blobs/bb/{H2}"), repo.join("blobs/l2")).unwrap();
+    w.revision(
+        &repo,
+        OLD,
+        &[("a.bin", "l1"), ("b.bin", "l2")],
+        &["pinned"],
+        60,
+    );
+    w.revision(&repo, NEW, &[("b.bin", "l2")], &["main"], 1);
+    let rec = w.run(false);
+    let paths: Vec<PathBuf> = rec
+        .actions
+        .iter()
+        .map(|a| a.path.clone().unwrap())
+        .collect();
+    assert_eq!(paths, vec![repo.join("snapshots").join(OLD), x.clone()]);
+    assert!(
+        rec.actions.iter().all(|a| a.outcome == "freed"),
+        "{:?}",
+        rec.actions
+    );
+    assert_eq!(
+        rec.actions[1].reason.as_deref().unwrap(),
+        format!("last link goes with models--org--two/snapshots/{OLD}, not read for 60 d (atime)")
+    );
+    assert!(!exists(&x) && exists(&y));
+    assert_eq!(
+        fs::read(repo.join("snapshots").join(NEW).join("b.bin"))
+            .unwrap()
+            .len(),
+        40_000
+    );
+}
+
+#[test]
+fn a_link_inside_the_store_or_a_hard_link_keeps_a_store_blob() {
+    let w = World::new();
+    let aliased = w.store_blob(H1, 30_000, 60);
+    symlink(H1, w.hub.join("blobs/aa").join("aa22")).unwrap();
+    let hard = w.store_blob(H2, 30_000, 60);
+    fs::hard_link(&hard, w.hub.join("other")).unwrap();
+    let rec = w.run(false);
+    assert!(rec.actions.is_empty(), "{:?}", rec.actions);
+    assert!(exists(&aliased) && exists(&hard));
+}
+
+#[test]
+fn links_are_counted_again_right_before_a_store_blob_goes() {
+    let w = World::new();
+    let blob = w.store_blob(H1, 100_000, 60);
+    let a = w.store_repo("models--org--a", H1, 60);
+    let old = a.join("snapshots").join(OLD);
+    // Idle at plan time; by the delete a process works in the revision, so
+    // it stays, and with it the link to the store blob.
+    let procs = Procs::seq(vec![
+        vec![],
+        vec![Proc {
+            pid: 42,
+            cwd: Some(old.clone()),
+            cmd: vec!["python".into()],
+        }],
+    ]);
+    let rec = w.run_with(&Ps(true), &Open::default(), &procs, true, false);
+    assert_eq!(rec.actions.len(), 2, "{:?}", rec.actions);
+    assert_eq!(by_path(&rec, &old).unwrap().outcome, "skipped");
+    let b = by_path(&rec, &blob).unwrap();
+    assert_eq!(b.outcome, "skipped");
+    assert!(
+        b.detail
+            .as_deref()
+            .unwrap()
+            .starts_with("still linked from"),
+        "{b:?}"
+    );
+    assert!(exists(&old) && exists(&blob));
+}
+
+#[test]
+fn an_orphan_store_blob_past_the_age_goes_a_young_or_open_one_stays() {
+    let w = World::new();
+    let old = w.store_blob(H1, 50_000, 45);
+    let young = w.store_blob(H2, 50_000, 10);
+    let open = w.store_blob(H3, 50_000, 45);
+    // Not a blob: a download in progress and a stray file are never touched.
+    let partial = w.hub.join("blobs/aa/aa99.incomplete");
+    fs::write(&partial, "x").unwrap();
+    set_times(&partial, w.ago(90), w.ago(90));
+    let files = Open([open.clone()].into_iter().collect());
+    let rec = w.run_with(&Ps(true), &files, &Procs::none(), true, false);
+    assert_eq!(rec.actions.len(), 1, "{:?}", rec.actions);
+    let a = by_path(&rec, &old).unwrap();
+    assert_eq!(a.outcome, "freed");
+    assert_eq!(
+        a.reason.as_deref(),
+        Some("orphan, not read for 45 d (atime)")
+    );
+    assert!(!exists(&old) && !exists(&old.with_extension("lock")));
+    assert!(!exists(&old.with_extension("refs")));
+    assert!(exists(&young) && exists(&open) && exists(&open.with_extension("lock")));
+    assert!(exists(&partial));
+}
+
+#[test]
+fn a_held_lock_keeps_an_orphan_store_blob() {
+    let w = World::new();
+    let blob = w.store_blob(H1, 50_000, 45);
+    let files = Open([blob.with_extension("lock")].into_iter().collect());
+    let rec = w.run_with(&Ps(true), &files, &Procs::none(), true, false);
+    assert!(rec.actions.is_empty(), "{:?}", rec.actions);
+    assert!(exists(&blob) && exists(&blob.with_extension("lock")));
+}
+
+#[test]
+fn dry_run_lists_store_blobs_with_size_and_reason() {
+    let w = World::new();
+    let orphan = w.store_blob(H2, 30_000, 70);
+    let linked = w.store_blob(H1, 100_000, 60);
+    let a = w.store_repo("models--org--a", H1, 60);
+    let rec = w.run(true);
+    let listed: Vec<(PathBuf, u64, String)> = rec
+        .actions
+        .iter()
+        .map(|a| (a.path.clone().unwrap(), a.bytes, a.reason.clone().unwrap()))
+        .collect();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    assert_eq!(listed[0].0, orphan);
+    assert!(listed[0].1 >= 30_000);
+    assert_eq!(listed[0].2, "orphan, not read for 70 d (atime)");
+    assert_eq!(listed[1].0, a.join("snapshots").join(OLD));
+    assert_eq!(listed[2].0, linked);
+    assert!(listed[2].1 >= 100_000);
+    assert_eq!(
+        listed[2].2,
+        format!("last link goes with models--org--a/snapshots/{OLD}, not read for 60 d (atime)")
+    );
+    assert!(rec.actions.iter().all(|a| a.outcome == "dry-run"));
+    assert!(exists(&orphan) && exists(&linked) && exists(&a));
 }
 
 #[test]
