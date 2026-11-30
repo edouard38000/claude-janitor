@@ -63,9 +63,11 @@ Cargo `target/` dirs under `~/code`, in git worktrees and plain checkouts alike.
 A candidate is deleted when it is Idle by the In-use check (below) and either:
 
 - nothing has built there for `target_max_age_days` (default 2); the last build is the newest mtime inside `target/`, the dir itself included. Reason: `no build for <n> d`;
-- or the branch checked out there (read from the checkout's git `HEAD`) has a merged or closed pull request. Reason: `pr merged` / `pr closed`. The state comes from `gh pr list -R <owner/repo> --head <branch> --state all --json state` against the checkout's github.com `origin`; any open PR for the branch makes it open, and a failed lookup, a detached HEAD, a non-GitHub remote or no PR counts as open. The age rule is checked first, so `gh` is asked only about `target/` dirs built in the last `target_max_age_days`.
+- or the branch checked out there (read from the checkout's git `HEAD`) has a merged or closed pull request. Reason: `pr merged` / `pr closed`. The state comes from `gh pr list -R <owner/repo> --head <branch> --state all --json state,isCrossRepository` against the checkout's github.com `origin`; PRs from forks are ignored (`--head` matches the branch name only), any open PR for the branch makes it open, and a failed lookup, a detached HEAD, a non-GitHub remote or no PR counts as open. The age rule is checked first, so `gh` is asked only about `target/` dirs built in the last `target_max_age_days`.
 
 Eligible dirs go oldest build first. Right before each deletion the eligibility and the In-use check run again, with a fresh process listing; the deletion goes through the Guard. Only `target/` is deleted: the janitor never removes a worktree, a branch or anything else in a checkout. If the process listing fails, nothing is deleted from this Bucket that Run.
+
+`run --dry-run` lists the `target/` dirs a Run would delete (eligible and Idle), each with size and reason; kept ones are not listed. Like any dry run it plans only below the Floor and stops listing once the projected free space reaches the Floor or the Per-run cap.
 
 ### The In-use check
 

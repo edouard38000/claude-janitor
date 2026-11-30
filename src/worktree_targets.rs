@@ -112,7 +112,7 @@ impl<R: CommandRunner> PrLookup for GhPrLookup<R> {
                 "--limit".into(),
                 "100".into(),
                 "--json".into(),
-                "state".into(),
+                "state,isCrossRepository".into(),
             ],
         )) else {
             return PrState::Unknown;
@@ -143,17 +143,25 @@ pub fn github_repo(url: &str) -> Option<String> {
     (ok(owner) && ok(repo)).then(|| format!("{owner}/{repo}"))
 }
 
-/// `gh pr list --json state` output -> one state for the branch: any open PR
-/// makes it open, else any merged one merged, else any closed one closed.
+/// `gh pr list --json state,isCrossRepository` output -> one state for the
+/// branch: any open PR makes it open, else any merged one merged, else any
+/// closed one closed. PRs from forks are ignored: `--head` matches the branch
+/// name only, so a fork's `main` must not stand for this repo's `main`.
 pub fn parse_pr_states(json: &str) -> PrState {
     #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
     struct Pr {
         state: String,
+        #[serde(default)]
+        is_cross_repository: bool,
     }
     let Ok(prs) = serde_json::from_str::<Vec<Pr>>(json) else {
         return PrState::Unknown;
     };
-    let has = |s: &str| prs.iter().any(|p| p.state.eq_ignore_ascii_case(s));
+    let has = |s: &str| {
+        prs.iter()
+            .any(|p| !p.is_cross_repository && p.state.eq_ignore_ascii_case(s))
+    };
     if has("OPEN") {
         PrState::Open
     } else if has("MERGED") {
@@ -357,9 +365,6 @@ impl Bucket for WorktreeTargets {
                 outcome: Outcome::Failed("worktree-targets has no commands".into()),
             };
         };
-        if path.file_name().is_none_or(|n| n != "target") {
-            return skipped("not a target/ dir".into());
-        }
         // Check again: the plan may be minutes old.
         let scan = match ctx.in_use.scan() {
             Ok(s) => s,
@@ -428,6 +433,17 @@ mod tests {
             parse_pr_states(r#"[{"state":"MERGED"},{"state":"OPEN"}]"#),
             PrState::Open
         );
+        // A fork's PR from a branch of the same name says nothing here.
+        assert_eq!(
+            parse_pr_states(r#"[{"state":"MERGED","isCrossRepository":true}]"#),
+            PrState::Unknown
+        );
+        assert_eq!(
+            parse_pr_states(
+                r#"[{"state":"CLOSED","isCrossRepository":true},{"state":"MERGED","isCrossRepository":false}]"#
+            ),
+            PrState::Merged
+        );
     }
 
     /// Answers `git remote get-url` and `gh pr list` from a script.
@@ -473,7 +489,7 @@ mod tests {
             gh.runner.calls.borrow().clone(),
             vec![
                 "git -C /c/x remote get-url origin".to_string(),
-                "gh pr list -R o/r --head ticket/1-a --state all --limit 100 --json state"
+                "gh pr list -R o/r --head ticket/1-a --state all --limit 100 --json state,isCrossRepository"
                     .to_string(),
             ]
         );
