@@ -36,6 +36,9 @@ pub const UVX_MIN_AGE: Duration = Duration::from_secs(10 * 60);
 pub const LSOF: &str = "/usr/sbin/lsof";
 pub const PS: &str = "/bin/ps";
 
+/// The lock had no live holder by the time it was looked up.
+const NO_HOLDER: &str = "no live lock holder found";
+
 pub struct PackageCaches {
     /// pip's cache dir (`~/Library/Caches/pip` on macOS).
     pub pip_dir: PathBuf,
@@ -212,6 +215,8 @@ fn is_uvx_command(command: &str) -> bool {
         return true;
     }
     words.next();
+    // uv's global flags (`uv --quiet tool run x`) may come before `tool`.
+    let mut words = words.skip_while(|w| w.starts_with('-'));
     prog == "uv" && words.next() == Some("tool") && matches!(words.next(), Some("uvx" | "run"))
 }
 
@@ -333,7 +338,7 @@ impl PackageCaches {
             .collect();
         if pids.is_empty() {
             // lsof exits 1 with no output when nothing has the file open.
-            return Err("no lock holder found".into());
+            return Err(NO_HOLDER.into());
         }
         let ps = run(
             PS,
@@ -349,7 +354,7 @@ impl PackageCaches {
         }
         let holders = holders_from(&pids, &parse_ps(&ps.stdout));
         if holders.is_empty() {
-            return Err("lock holders have exited".into());
+            return Err(NO_HOLDER.into());
         }
         Ok(holders)
     }
@@ -358,6 +363,14 @@ impl PackageCaches {
     /// skip and count the skip.
     fn uv_in_use(&self, spec: &CommandSpec, fb: &UvFallback, ctx: &Ctx) -> Outcome {
         let holders = self.lock_holders(fb, ctx);
+        if holders.as_ref().err().map(String::as_str) == Some(NO_HOLDER) {
+            // The holder has just let go: try the plain prune once more.
+            let outcome = command_outcome(spec, ctx.commands.run(spec));
+            if outcome == Outcome::Freed {
+                self.record_success(fb);
+                return outcome;
+            }
+        }
         if let Ok(hs) = &holders {
             if hs.iter().all(Holder::idle_uvx) {
                 let mut forced = spec.clone();
@@ -370,8 +383,11 @@ impl PackageCaches {
                     )),
                     o => o,
                 };
+                // A failed force pruned nothing: it counts toward the alert.
                 if outcome == Outcome::Freed {
                     self.record_success(fb);
+                } else {
+                    self.record_skip(fb, ctx, hs);
                 }
                 return outcome;
             }
@@ -525,6 +541,7 @@ mod tests {
             "/opt/homebrew/bin/uvx --from x y",
             "uv tool uvx ableton-mcp",
             "/Users/e/.local/bin/uv tool run ruff",
+            "uv --quiet --offline tool uvx srv",
         ] {
             assert!(is_uvx_command(c), "{c}");
         }

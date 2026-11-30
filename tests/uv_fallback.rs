@@ -38,6 +38,9 @@ impl Clock for FakeClock {
 /// answer from `lsof_out` and `ps_out`.
 struct FakeCommands {
     plain_prune_free: bool,
+    force_fails: bool,
+    /// The plain prune is in use only on its first call.
+    in_use_once: bool,
     lsof_out: Option<String>,
     ps_out: String,
     calls: RefCell<Vec<String>>,
@@ -56,8 +59,20 @@ impl CommandRunner for FakeCommands {
         self.calls.borrow_mut().push(spec.display());
         assert!(!spec.args.iter().any(|a| a == "clean"));
         match spec.program.as_str() {
+            "uv" if spec.args.iter().any(|a| a == "--force") && self.force_fails => {
+                Ok(CmdOutput {
+                    status: Some(2),
+                    stderr: "error: boom".into(),
+                    ..Default::default()
+                })
+            }
             "uv" if spec.args.iter().any(|a| a == "--force") => ok(""),
             "uv" if self.plain_prune_free => ok(""),
+            "uv" if self.in_use_once
+                && self.calls.borrow().iter().filter(|c| *c == "uv cache prune").count() > 1 =>
+            {
+                ok("")
+            }
             "uv" => Ok(CmdOutput {
                 status: None,
                 stderr: "Cache is currently in-use, waiting for other uv processes to finish (use `--force` to override)".into(),
@@ -158,6 +173,8 @@ fn ps(rows: &[(u32, u32, &str, &str)]) -> String {
 fn in_use(lsof: &str, ps_out: String) -> FakeCommands {
     FakeCommands {
         plain_prune_free: false,
+        force_fails: false,
+        in_use_once: false,
         lsof_out: Some(lsof.into()),
         ps_out,
         calls: RefCell::default(),
@@ -196,6 +213,35 @@ fn lock_held_only_by_an_old_uvx_server_forces_the_prune() {
     assert_eq!(outcome, "freed", "{detail:?}");
     assert!(calls.iter().any(|c| c == FORCED), "{calls:?}");
     assert!(w.notes.0.borrow().is_empty());
+}
+
+#[test]
+fn a_failing_force_names_the_holders_and_counts_toward_the_alert() {
+    let mut w = World::new();
+    w.config.uv_alert_after_runs = 2;
+    let failing = || FakeCommands {
+        force_fails: true,
+        ..in_use("4242\n", old_uvx_table())
+    };
+    let (outcome, detail, _) = w.run(failing());
+    assert_eq!(outcome, "failed");
+    let detail = detail.unwrap();
+    assert!(detail.contains("forced past idle uvx holders") && detail.contains("pid 4242"));
+    w.run(failing());
+    assert_eq!(w.notes.0.borrow().len(), 1);
+}
+
+#[test]
+fn a_lock_released_before_lookup_retries_the_plain_prune() {
+    let w = World::new();
+    let cmds = FakeCommands {
+        in_use_once: true,
+        ..in_use("", old_uvx_table())
+    };
+    let (outcome, _, calls) = w.run(cmds);
+    assert_eq!(outcome, "freed");
+    assert!(!calls.iter().any(|c| c == FORCED), "{calls:?}");
+    assert_eq!(UvSkipState::load(&w.state()).skipped_runs, 0);
 }
 
 #[test]
@@ -273,6 +319,8 @@ fn three_skipped_runs_notify_once_and_a_prune_resets_the_count() {
     // A successful prune resets the count.
     let free = FakeCommands {
         plain_prune_free: true,
+        force_fails: false,
+        in_use_once: false,
         lsof_out: None,
         ps_out: String::new(),
         calls: RefCell::default(),
