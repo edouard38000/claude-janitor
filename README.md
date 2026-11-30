@@ -6,7 +6,7 @@ Personal tool: an always-on, capped background job that frees disk space taken b
 
 ```bash
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
-claude-janitor run --dry-run    # log what a Run would do, delete nothing
+claude-janitor run --dry-run    # log and list what a Run would do (size, reason), delete nothing
 claude-janitor run              # one Run (also the default with no subcommand)
 claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list
 claude-janitor report -n 50     # the last 50
@@ -28,7 +28,7 @@ A Run:
 1. takes a non-blocking lock (`~/Library/Logs/claude-janitor/run.lock`); if another Run holds it, logs a `skipped: overlapping` Run and exits 0;
 2. measures free space on the home volume (statvfs, space available to the user; purgeable space is not counted);
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap;
-4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes and outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`).
+4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes, outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`) and, when its Bucket gives one, the reason it was eligible (`pr merged`, `no build for 5 d`). `run --dry-run` also prints each planned action on its own line with size and reason.
 
 ### Unreachable Floor notice
 
@@ -55,6 +55,17 @@ Claude Code keeps one scratch folder per session at `/private/tmp/claude-<uid>/<
 A session folder is deleted only if it is Idle by the In-use check (below) and nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
 
 If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and both checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
+
+### Worktree targets Bucket
+
+Cargo `target/` dirs under `~/code`, in git worktrees and plain checkouts alike. A candidate is a `target/` dir next to a `Cargo.toml`, found by walking `~/code` at most 4 levels deep (so `~/code/<repo>/.claude/worktrees/<name>` is covered), never following symlinks and never entering `.git`, `target` or `node_modules`. A `target/` the Guard would refuse (not ignored by git, tracked, holding a `.git`) is not a candidate.
+
+A candidate is deleted when it is Idle by the In-use check (below) and either:
+
+- nothing has built there for `target_max_age_days` (default 2); the last build is the newest mtime inside `target/`, the dir itself included. Reason: `no build for <n> d`;
+- or the branch checked out there (read from the checkout's git `HEAD`) has a merged or closed pull request. Reason: `pr merged` / `pr closed`. The state comes from `gh pr list -R <owner/repo> --head <branch> --state all --json state` against the checkout's github.com `origin`; any open PR for the branch makes it open, and a failed lookup, a detached HEAD, a non-GitHub remote or no PR counts as open. The age rule is checked first, so `gh` is asked only about `target/` dirs built in the last `target_max_age_days`.
+
+Eligible dirs go oldest build first. Right before each deletion the eligibility and the In-use check run again, with a fresh process listing; the deletion goes through the Guard. Only `target/` is deleted: the janitor never removes a worktree, a branch or anything else in a checkout. If the process listing fails, nothing is deleted from this Bucket that Run.
 
 ### The In-use check
 
@@ -89,9 +100,10 @@ These lists are compiled in. The config can only narrow them.
 ```toml
 floor_gb = 60                    # do nothing while at least this much is free
 per_run_cap_gb = 20              # stop once a Run has freed this much
-buckets = ["package-caches", "session-scratch"]   # enabled, in order
+buckets = ["session-scratch", "package-caches", "worktree-targets"]   # enabled, in order
 command_timeout_secs = 900       # per uv/npm command; on timeout it is killed and logged as failed
 pip_max_age_days = 30            # pip cache files older than this are deleted
+target_max_age_days = 2          # an open-PR target/ with no build for this many days is deleted
 uv_alert_after_runs = 3          # notify once after this many Runs in a row skipped uv prune
 
 # Optional: narrow the compiled-in allowlist (intersection only; roots outside

@@ -13,7 +13,8 @@ pub const GB: f64 = 1_000_000_000.0;
 /// Bucket names the config may enable.
 pub const PACKAGE_CACHES: &str = "package-caches";
 pub const SESSION_SCRATCH: &str = "session-scratch";
-pub const KNOWN_BUCKETS: &[&str] = &[PACKAGE_CACHES, SESSION_SCRATCH];
+pub const WORKTREE_TARGETS: &str = "worktree-targets";
+pub const KNOWN_BUCKETS: &[&str] = &[PACKAGE_CACHES, SESSION_SCRATCH, WORKTREE_TARGETS];
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -28,6 +29,9 @@ pub struct Config {
     pub command_timeout_secs: u64,
     /// pip cache files older than this many days are deleted.
     pub pip_max_age_days: u64,
+    /// An open-PR `target/` nothing has built in for this many days is
+    /// deleted (a merged or closed PR's goes as soon as it is Idle).
+    pub target_max_age_days: u64,
     /// Notify once after this many Runs in a row skipped `uv cache prune`
     /// because the cache was held by something other than idle uvx servers.
     pub uv_alert_after_runs: u32,
@@ -61,9 +65,14 @@ impl Default for Config {
         Config {
             floor_gb: 60.0,
             per_run_cap_gb: 20.0,
-            buckets: vec![PACKAGE_CACHES.into(), SESSION_SCRATCH.into()],
+            buckets: vec![
+                SESSION_SCRATCH.into(),
+                PACKAGE_CACHES.into(),
+                WORKTREE_TARGETS.into(),
+            ],
             command_timeout_secs: 900,
             pip_max_age_days: 30,
+            target_max_age_days: 2,
             uv_alert_after_runs: 3,
             allow_roots: None,
             extra_deny: Vec::new(),
@@ -119,6 +128,9 @@ impl Config {
         if self.pip_max_age_days == 0 {
             bail!("pip_max_age_days must be >= 1");
         }
+        if self.target_max_age_days == 0 {
+            bail!("target_max_age_days must be >= 1");
+        }
         if self.uv_alert_after_runs == 0 {
             bail!("uv_alert_after_runs must be >= 1");
         }
@@ -162,8 +174,12 @@ mod tests {
         assert_eq!(c.floor_bytes(), 60_000_000_000);
         assert_eq!(c.cap_bytes(), 20_000_000_000);
         assert!(c.bucket_enabled(PACKAGE_CACHES));
-        assert!(c.bucket_enabled(SESSION_SCRATCH));
+        assert_eq!(
+            c.buckets,
+            vec![SESSION_SCRATCH, PACKAGE_CACHES, WORKTREE_TARGETS]
+        );
         assert_eq!(c.pip_max_age_days, 30);
+        assert_eq!(c.target_max_age_days, 2);
         assert_eq!(c.uv_alert_after_runs, 3);
     }
 
@@ -178,7 +194,7 @@ mod tests {
     fn partial_file_overrides_and_expands_tilde() {
         let home = Path::new("/Users/e");
         let c = Config::from_toml(
-            "floor_gb = 80\nuv_alert_after_runs = 5\nbuckets = [\"package-caches\"]\nextra_deny = [\"~/.cache/uv/keep\"]\n[programs]\nuv = \"/opt/homebrew/bin/uv\"\n",
+            "floor_gb = 80\nuv_alert_after_runs = 5\ntarget_max_age_days = 7\nbuckets = [\"package-caches\"]\nextra_deny = [\"~/.cache/uv/keep\"]\n[programs]\nuv = \"/opt/homebrew/bin/uv\"\n",
             home,
         )
         .unwrap();
@@ -189,6 +205,7 @@ mod tests {
         assert_eq!(c.programs.uv, "/opt/homebrew/bin/uv");
         assert_eq!(c.programs.npm, "npm");
         assert_eq!(c.uv_alert_after_runs, 5);
+        assert_eq!(c.target_max_age_days, 7);
     }
 
     #[test]
@@ -200,6 +217,7 @@ mod tests {
             "floor_gb = -1",
             "per_run_cap_gb = 0",
             "uv_alert_after_runs = 0",
+            "target_max_age_days = 0",
             "buckets = [\"cargo-target\"]",
             "extra_deny = [\"relative/path\"]",
             "[programs]\npip = \"pip\"",

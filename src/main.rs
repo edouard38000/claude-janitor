@@ -10,20 +10,21 @@ use clap::{Parser, Subcommand};
 use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::{Clock, SystemClock};
 use claude_janitor::command::SystemRunner;
-use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
+use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH, WORKTREE_TARGETS};
 use claude_janitor::disk::StatvfsProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{Guard, TARGET_ROOT};
 use claude_janitor::in_use::{CargoQueueFiles, InUseCheck, Lsof, PsTable, SysProcesses};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::{PackageCaches, UvFallback};
-use claude_janitor::report::{format_report, format_unreachable};
+use claude_janitor::report::{format_actions, format_report, format_unreachable};
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::SessionScratch;
 use claude_janitor::unreachable::{
     bucket_roots, notice_after_run, NoticeCtx, NoticeStore, PduScan,
 };
+use claude_janitor::worktree_targets::{GhPrLookup, WorktreeTargets};
 
 #[derive(Parser)]
 #[command(
@@ -185,6 +186,13 @@ fn real_main() -> Result<ExitCode> {
                     buckets.push(Box::new(SessionScratch {
                         root: sessions_root.clone(),
                     }));
+                } else if name == WORKTREE_TARGETS {
+                    buckets.push(Box::new(WorktreeTargets {
+                        code_root: paths.home.join(TARGET_ROOT),
+                        prs: Box::new(GhPrLookup {
+                            runner: SystemRunner,
+                        }),
+                    }));
                 }
             }
             let probe = StatvfsProbe {
@@ -214,6 +222,9 @@ fn real_main() -> Result<ExitCode> {
                 if dry_run { "would free" } else { "freed" },
                 rec.freed_total as f64 / GB,
             );
+            if dry_run {
+                print!("{}", format_actions(&rec, &paths.home));
+            }
             // A notifier failure never fails the Run.
             if let Err(e) = notify_run(&rec, &Osascript) {
                 eprintln!("claude-janitor: notification failed: {e}");

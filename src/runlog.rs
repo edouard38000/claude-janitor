@@ -52,6 +52,9 @@ pub struct ActionRecord {
     pub free_delta: Option<i64>,
     /// "freed", "dry-run", "skipped", "failed" or "refused".
     pub outcome: String,
+    /// Why the action was eligible, when its Bucket says.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
 }
