@@ -218,6 +218,60 @@ fn a_cargo_queue_slot_holder_counts_only_while_its_pid_runs() {
 }
 
 #[test]
+fn a_new_format_slot_holder_keeps_its_dir_and_leaves_others_idle() {
+    let f = Fixture::new();
+    let other = f.base.join("code/wt-y");
+    fs::create_dir_all(other.join("target")).unwrap();
+    let queue = CargoQueueFiles {
+        dir: f.queue_dir.clone(),
+    };
+    fs::write(
+        f.queue_dir.join("slot-0.lock.who"),
+        format!(
+            "pid 73117 (cargo-queue 61442) since Mon Nov 30 15:58:09 2026 in {}: cargo build --bins --release",
+            f.wt.display()
+        ),
+    )
+    .unwrap();
+    let cargo = proc(73117, &f.wt, &["/x/cargo", "build", "--bins", "--release"]);
+    let parent = proc(
+        61442,
+        &f.wt,
+        &[
+            "/usr/bin/perl",
+            "/x/.local/bin/cargo",
+            "build",
+            "--bins",
+            "--release",
+        ],
+    );
+    let why = f
+        .with_queue(vec![cargo.clone(), parent.clone()], &queue, &f.target)
+        .unwrap();
+    assert!(why.contains("slot holder 73117"), "{why}");
+    assert_eq!(
+        f.with_queue(
+            vec![cargo.clone(), parent.clone()],
+            &queue,
+            &other.join("target")
+        ),
+        None
+    );
+    // Either pid alone keeps the holder live.
+    assert!(f.with_queue(vec![cargo], &queue, &f.target).is_some());
+    let parent_only = proc(
+        61442,
+        &f.base.join("elsewhere"),
+        &["/usr/bin/perl", "/x/sleep.pl"],
+    );
+    let why = f.with_queue(vec![parent_only], &queue, &f.target).unwrap();
+    assert!(why.contains("slot holder 61442"), "{why}");
+    // Both gone: a stale file.
+    let zsh = proc(1, &f.base, &["zsh"]);
+    assert_eq!(f.with_queue(vec![zsh], &queue, &f.target), None);
+}
+
+#[test]
 fn an_unreadable_who_file_makes_everything_in_use() {
     let f = Fixture::new();
     let queue = CargoQueueFiles {

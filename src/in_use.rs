@@ -165,27 +165,53 @@ impl Processes for SysProcesses {
 /// cargo-queue's state as its script (`~/.claude/scripts/cargo-queue`) keeps
 /// it in `dir` (`~/.cache/cargo-queue`):
 ///
-/// - a holder writes `slot-<n>.lock.who` = `pid <pid> since <date> in <cwd>:
-///   cargo <args>` when it takes a slot, then execs into cargo with the same
-///   pid. The file is never removed, so it counts only while that pid runs.
+/// - a holder writes `slot-<n>.lock.who` when it takes a slot. Since
+///   2026-11-30 the script forks: the file reads `pid <cargo pid> (cargo-queue
+///   <perl pid>) since <date> in <cwd>: cargo <args>`, where the perl parent
+///   holds the slot lock until cargo exits. Older scripts exec'd into cargo and
+///   wrote `pid <pid> since …` (no parenthesised part); both are read. The file
+///   is never removed, so it counts only while one of its pids runs.
 /// - a waiter is not written anywhere: it is the perl process running the
-///   cargo-queue script (`perl …/cargo build …`) that has not exec'd yet. It is
-///   read from the process list, with its cwd.
+///   cargo-queue script (`perl …/cargo build …`). It is read from the
+///   process list, with its cwd; the parent of a running build matches too.
 pub struct CargoQueueFiles {
     pub dir: PathBuf,
 }
 
-/// `pid <pid> since <date> in <cwd>: cargo <args>` -> (pid, cwd, args).
-pub fn parse_who(text: &str) -> Option<(u32, PathBuf, String)> {
+/// A parsed `slot-<n>.lock.who` file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Who {
+    /// cargo's pid.
+    pub pid: u32,
+    /// The perl parent that holds the slot lock (new format only).
+    pub queue_pid: Option<u32>,
+    pub cwd: PathBuf,
+    pub args: String,
+}
+
+/// `pid <pid> [(cargo-queue <pid>)] since <date> in <cwd>: cargo <args>`.
+pub fn parse_who(text: &str) -> Option<Who> {
     let rest = text.trim_end_matches('\n').strip_prefix("pid ")?;
-    let (pid, rest) = rest.split_once(" since ")?;
+    let (pids, rest) = rest.split_once(" since ")?;
+    let (pid, queue_pid) = match pids.split_once(' ') {
+        None => (pids, None),
+        Some((pid, q)) => {
+            let q = q.strip_prefix("(cargo-queue ")?.strip_suffix(')')?;
+            (pid, Some(q.parse().ok()?))
+        }
+    };
     let pid = pid.parse().ok()?;
     let (_date, rest) = rest.split_once(" in ")?;
     let (cwd, args) = rest.split_once(": cargo")?;
     if !cwd.starts_with('/') {
         return None;
     }
-    Some((pid, PathBuf::from(cwd), args.trim().to_string()))
+    Some(Who {
+        pid,
+        queue_pid,
+        cwd: PathBuf::from(cwd),
+        args: args.trim().to_string(),
+    })
 }
 
 fn base_name(arg: &str) -> &str {
@@ -195,7 +221,14 @@ fn base_name(arg: &str) -> &str {
         .unwrap_or(arg)
 }
 
-/// A perl process running the cargo-queue script, still waiting for a slot.
+/// A perl process running the cargo-queue script: a waiter, or the parent of
+/// a running build.
+///
+/// Since cargo-queue forks, the perl parent of a running build (the slot
+/// holder's `queue_pid`) matches too, so a holder is also listed as a waiter.
+/// That is harmless: it has the same cwd and args as the build, so it guards
+/// the same folders. It also covers the moment between taking the slot and
+/// writing the who file, when that file still names the last holder.
 fn is_waiter(cmd: &[String]) -> bool {
     let Some(first) = cmd.first() else {
         return false;
@@ -264,16 +297,28 @@ impl CargoQueue for CargoQueueFiles {
                 continue;
             }
             let text = fs::read_to_string(entry.path())?;
-            let (pid, cwd, args) = parse_who(&text).ok_or_else(|| {
+            let who = parse_who(&text).ok_or_else(|| {
                 io::Error::other(format!("unreadable {}: {text:?}", entry.path().display()))
             })?;
-            // A stale file: its pid no longer runs.
-            let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+            // Live while cargo or its slot-holding parent runs; a stale file
+            // otherwise.
+            let live: Vec<&Proc> = procs
+                .iter()
+                .filter(|p| p.pid == who.pid || Some(p.pid) == who.queue_pid)
+                .collect();
+            if live.is_empty() {
                 continue;
+            }
+            let pid = if live.iter().any(|p| p.pid == who.pid) {
+                who.pid
+            } else {
+                live[0].pid
             };
-            let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
-            let mut dirs = build_dirs(Some(&cwd), &args);
-            dirs.extend(build_dirs(p.cwd.as_deref(), &p.cmd));
+            let args: Vec<String> = who.args.split_whitespace().map(str::to_string).collect();
+            let mut dirs = build_dirs(Some(&who.cwd), &args);
+            for p in &live {
+                dirs.extend(build_dirs(p.cwd.as_deref(), &p.cmd));
+            }
             out.push(QueueWorker {
                 pid,
                 holder: true,
@@ -565,9 +610,34 @@ mod tests {
             parse_who(
                 "pid 72628 since Mon Nov 30 13:59:02 2026 in /Users/e/code/wt/x-1: cargo test -p a\n"
             ),
-            Some((72628, PathBuf::from("/Users/e/code/wt/x-1"), "test -p a".into()))
+            Some(Who {
+                pid: 72628,
+                queue_pid: None,
+                cwd: PathBuf::from("/Users/e/code/wt/x-1"),
+                args: "test -p a".into(),
+            })
+        );
+        assert_eq!(
+            parse_who(
+                "pid 73117 (cargo-queue 61442) since Mon Nov 30 15:58:09 2026 in /Users/e/app/src-tauri: cargo build --bins --release"
+            ),
+            Some(Who {
+                pid: 73117,
+                queue_pid: Some(61442),
+                cwd: PathBuf::from("/Users/e/app/src-tauri"),
+                args: "build --bins --release".into(),
+            })
         );
         assert_eq!(parse_who("garbage"), None);
+        assert_eq!(
+            parse_who("pid 1 (cargo-queue x) since d in /a: cargo b"),
+            None
+        );
+        assert_eq!(parse_who("pid 1 (other 2) since d in /a: cargo b"), None);
+        assert_eq!(
+            parse_who("pid 1 (cargo-queue 2 since d in /a: cargo b"),
+            None
+        );
         assert_eq!(parse_who("pid x since d in /a: cargo b"), None);
         assert_eq!(parse_who("pid 1 since d in rel: cargo b"), None);
     }
@@ -585,6 +655,14 @@ mod tests {
         assert!(!is_waiter(&s(&["/x/cargo", "build"])));
         assert!(!is_waiter(&s(&["perl", "/x/other.pl"])));
         assert!(!is_waiter(&[]));
+        // The perl parent of a running build (it holds the slot) matches too.
+        assert!(is_waiter(&s(&[
+            "/usr/bin/perl",
+            "/Users/e/.local/bin/cargo",
+            "build",
+            "--bins",
+            "--release"
+        ])));
     }
 
     #[test]
