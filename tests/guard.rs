@@ -441,3 +441,282 @@ fn extra_deny_inside_a_root_only_carves_it_out() {
     assert!(!g.allow_roots().contains(&h.join("Library/Caches/pip")));
     assert!(g.allow_roots().contains(&h.join(".cache/uv")));
 }
+
+/// Run git in `dir`, with no global or system config, and assert it worked.
+fn git(dir: &Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+        .args(args)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A Rust crate in a git repo at `dir`: `Cargo.toml`, `src/main.rs`, a
+/// `.gitignore` with `ignore` in it, and a built `target/`.
+fn crate_repo(dir: &Path, ignore: &str) -> PathBuf {
+    fs::create_dir_all(dir).unwrap();
+    git(dir, &["init", "-q"]);
+    touch(&dir.join("Cargo.toml"));
+    touch(&dir.join("src/main.rs"));
+    fs::write(dir.join(".gitignore"), ignore).unwrap();
+    let target = dir.join("target");
+    fs::write(
+        {
+            fs::create_dir_all(target.join("debug")).unwrap();
+            target.join("debug/app")
+        },
+        vec![7u8; 32 * 1024],
+    )
+    .unwrap();
+    target
+}
+
+#[test]
+fn an_ignored_target_next_to_cargo_toml_under_code_is_accepted() {
+    let f = fixture();
+    let h = &f.home;
+    let target = crate_repo(&h.join("code/app"), "/target\n");
+    assert_case(&f.guard, &target, Want::Accept);
+    assert_eq!(f.guard.check(&target).unwrap(), target);
+
+    // A linked worktree (whose `.git` is a file) with its own target/.
+    let main = h.join("code/app");
+    git(&main, &["add", "."]);
+    git(&main, &["commit", "-q", "-m", "init"]);
+    let wt = h.join("code/wt-app-1");
+    git(&main, &["worktree", "add", "-q", wt.to_str().unwrap()]);
+    fs::create_dir_all(wt.join("target/release")).unwrap();
+    touch(&wt.join("target/release/app"));
+    assert_case(&f.guard, &wt.join("target"), Want::Accept);
+
+    // A nested workspace member's target/ is covered by a `target` pattern.
+    let nested = crate_repo(&h.join("code/ws"), "target\n");
+    let member = h.join("code/ws/crates/core");
+    touch(&member.join("Cargo.toml"));
+    fs::create_dir_all(member.join("target")).unwrap();
+    assert_case(&f.guard, &nested, Want::Accept);
+    assert_case(&f.guard, &member.join("target"), Want::Accept);
+
+    // Removal frees the target/ and leaves the crate alone.
+    assert!(f.guard.remove(&target).unwrap() >= 32 * 1024);
+    assert!(!target.exists());
+    assert!(main.join("Cargo.toml").exists() && main.join("src/main.rs").exists());
+    assert!(main.join(".git").is_dir());
+    f.guard.remove(&wt.join("target")).unwrap();
+    assert!(wt.join(".git").is_file() && wt.join("Cargo.toml").exists());
+}
+
+fn assert_not_target(guard: &Guard, path: &Path) {
+    let got = guard.check(path);
+    assert!(
+        matches!(got, Err(Refusal::NotBuildTarget(_))),
+        "{}: got {got:?}",
+        path.display()
+    );
+}
+
+#[test]
+fn everything_else_under_code_is_refused() {
+    let f = fixture();
+    let h = &f.home;
+
+    // target/ without a Cargo.toml next to it.
+    let no_toml = crate_repo(&h.join("code/no-toml"), "/target\n");
+    fs::remove_file(h.join("code/no-toml/Cargo.toml")).unwrap();
+    assert_not_target(&f.guard, &no_toml);
+    // A Cargo.toml that is a directory doesn't count either.
+    fs::create_dir(h.join("code/no-toml/Cargo.toml")).unwrap();
+    assert_not_target(&f.guard, &no_toml);
+
+    // A tracked target/ (ignored by a pattern, but files were force-added).
+    let tracked = crate_repo(&h.join("code/tracked"), "/target\n");
+    git(&h.join("code/tracked"), &["add", "-f", "target/debug/app"]);
+    assert_not_target(&f.guard, &tracked);
+
+    // A target/ that git does not ignore at all.
+    let plain = crate_repo(&h.join("code/plain"), "");
+    assert_not_target(&f.guard, &plain);
+
+    // A target/ outside any git tree: not ignored by git.
+    let loose = h.join("code/loose");
+    touch(&loose.join("Cargo.toml"));
+    fs::create_dir_all(loose.join("target")).unwrap();
+    assert_not_target(&f.guard, &loose.join("target"));
+
+    // A target/ that contains .git, as a dir or a file, at any depth.
+    let gitdir = crate_repo(&h.join("code/gitdir"), "/target\n");
+    fs::create_dir_all(gitdir.join("debug/build/dep/.git")).unwrap();
+    assert_case(&f.guard, &gitdir, Want::Git);
+    let gitfile = crate_repo(&h.join("code/gitfile"), "/target\n");
+    touch(&gitfile.join(".git"));
+    assert_case(&f.guard, &gitfile, Want::Git);
+    assert!(f.guard.remove(&gitfile).is_err());
+    assert!(gitfile.join("debug/app").exists());
+
+    // A target/ symlinked to a directory inside the repo.
+    let linked = h.join("code/linked");
+    crate_repo(&linked, "/target\n");
+    fs::rename(linked.join("target"), linked.join("real-target")).unwrap();
+    symlink(linked.join("real-target"), linked.join("target")).unwrap();
+    assert_not_target(&f.guard, &linked.join("target"));
+
+    // A target named path inside .git, and a file named target.
+    let in_dot_git = h.join("code/app/.git/target");
+    crate_repo(&h.join("code/app"), "/target\n");
+    touch(&h.join("code/app/.git/Cargo.toml"));
+    fs::create_dir_all(&in_dot_git).unwrap();
+    assert_case(&f.guard, &in_dot_git, Want::Git);
+    let file = h.join("code/file-target");
+    crate_repo(&file, "target\n");
+    fs::remove_dir_all(file.join("target")).unwrap();
+    touch(&file.join("target"));
+    assert_not_target(&f.guard, &file.join("target"));
+
+    // Any other dir or file in a git tree under ~/code, including what is
+    // inside an ignored target/, and ~/code itself.
+    let app = h.join("code/app");
+    for p in [
+        app.clone(),
+        app.join("src"),
+        app.join("src/main.rs"),
+        app.join("Cargo.toml"),
+        app.join(".git"),
+        app.join("target/debug"),
+        app.join("target/debug/app"),
+        h.join("code/repo"),
+    ] {
+        assert_case(&f.guard, &p, Want::Outside);
+    }
+    assert_case(&f.guard, &h.join("code"), Want::Root);
+    assert!(f.guard.remove(&app.join("src")).is_err());
+    assert!(app.join("src/main.rs").exists());
+}
+
+#[test]
+fn a_symlink_out_of_code_is_an_escape() {
+    let f = fixture();
+    let h = &f.home;
+    let target = crate_repo(&h.join("elsewhere/app"), "/target\n");
+    symlink(h.join("elsewhere/app"), h.join("code/app-link")).unwrap();
+    assert_case(&f.guard, &h.join("code/app-link/target"), Want::Escape);
+    assert!(target.exists());
+}
+
+#[test]
+fn narrowing_to_a_dir_under_code_keeps_only_the_exception() {
+    let f = fixture();
+    let h = &f.home;
+    let target = crate_repo(&h.join("code/app"), "/target\n");
+    let g = f.guard.clone().narrowed(Some(&[h.join("code/app")]), &[]);
+    assert_eq!(g.allow_roots(), &[h.join("code/app")]);
+    assert_case(&g, &target, Want::Accept);
+    assert_case(&g, &h.join("code/app/src"), Want::Outside);
+    // Narrowing to the target/ itself leaves nothing deletable inside it.
+    let g = f
+        .guard
+        .clone()
+        .narrowed(Some(std::slice::from_ref(&target)), &[]);
+    assert_case(&g, &target, Want::Root);
+    assert_case(&g, &target.join("debug"), Want::Outside);
+    // An extra deny entry still wins.
+    let g = f.guard.clone().narrowed(None, &[h.join("code/app")]);
+    assert_case(&g, &target, Want::Denylisted);
+}
+
+#[test]
+fn model_cache_entries_are_accepted_and_their_roots_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let blob = h.join(".cache/huggingface/hub/models--org--m/blobs/abc123");
+    touch(&blob);
+    let snap = h.join(".cache/huggingface/hub/models--org--m/snapshots/rev1");
+    fs::create_dir_all(&snap).unwrap();
+    symlink(&blob, snap.join("model.safetensors")).unwrap();
+    let ckpt = h.join(".cache/torch/hub/checkpoints/resnet.pth");
+    touch(&ckpt);
+    for p in [&blob, &snap, &snap.join("model.safetensors"), &ckpt] {
+        assert_case(&f.guard, p, Want::Accept);
+    }
+    for p in [h.join(".cache/huggingface"), h.join(".cache/torch")] {
+        assert_case(&f.guard, &p, Want::Root);
+    }
+    // A model cache cloned as a git repo is still refused.
+    let repo = h.join(".cache/huggingface/hub/cloned");
+    fs::create_dir_all(repo.join(".git")).unwrap();
+    assert_case(&f.guard, &repo, Want::Git);
+    f.guard.remove(&snap).unwrap();
+    assert!(blob.exists());
+}
+
+#[test]
+fn only_the_repos_own_ignore_rules_count() {
+    let f = fixture();
+    let h = &f.home;
+    // A global excludes file that ignores `target` everywhere, as many Rust
+    // developers have. Every git call in this test binary turns global
+    // config off, so pointing XDG_CONFIG_HOME at it affects only the Guard.
+    let xdg = h.join("xdg");
+    fs::create_dir_all(xdg.join("git")).unwrap();
+    fs::write(xdg.join("git/ignore"), "target\n").unwrap();
+    std::env::set_var("XDG_CONFIG_HOME", &xdg);
+    let plain = crate_repo(&h.join("code/plain"), "");
+    assert_not_target(&f.guard, &plain);
+    // .git/info/exclude is the repo's own and counts.
+    fs::write(h.join("code/plain/.git/info/exclude"), "/target\n").unwrap();
+    assert_case(&f.guard, &plain, Want::Accept);
+}
+
+#[test]
+fn a_tracked_target_in_any_letter_case_is_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let app = h.join("code/app");
+    let target = crate_repo(&app, "/target\n");
+    touch(&app.join("Target/keep.rs"));
+    git(&app, &["add", "Target/keep.rs"]);
+    assert_not_target(&f.guard, &target);
+}
+
+#[test]
+fn a_narrowed_root_inside_a_repo_still_finds_the_repo() {
+    let f = fixture();
+    let h = &f.home;
+    crate_repo(&h.join("code/ws"), "target\n");
+    let member = h.join("code/ws/crates/core");
+    touch(&member.join("Cargo.toml"));
+    fs::create_dir_all(member.join("target")).unwrap();
+    let g = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join("code/ws/crates")]), &[]);
+    assert_case(&g, &member.join("target"), Want::Accept);
+}
+
+#[test]
+fn hugging_face_tokens_and_config_are_refused() {
+    let f = fixture();
+    let h = &f.home;
+    let token = h.join(".cache/huggingface/token");
+    touch(&token);
+    let stored = h.join(".cache/huggingface/stored_tokens");
+    touch(&stored);
+    let acc = h.join(".cache/huggingface/accelerate/default_config.yaml");
+    touch(&acc);
+    for p in [
+        &token,
+        &stored,
+        &acc,
+        &h.join(".cache/huggingface/accelerate"),
+    ] {
+        assert_case(&f.guard, p, Want::Denylisted);
+    }
+    let g = Guard::builtin(&f.home, &f.home.join("none"), uid());
+    assert!(g.allow_roots().contains(&h.join(".cache/huggingface")));
+    assert!(f.guard.remove(&token).is_err());
+    assert!(token.exists());
+}

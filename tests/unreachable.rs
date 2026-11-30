@@ -15,13 +15,13 @@ use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{Guard, TARGET_ROOT};
 use claude_janitor::notify::{Notifier, TITLE};
 use claude_janitor::report::format_unreachable;
 use claude_janitor::runlog::{RunLog, RunRecord};
 use claude_janitor::runner::{floor_unreachable, Runner, EXHAUSTED};
 use claude_janitor::unreachable::{
-    notice_after_run, NoticeCtx, NoticeStore, PduScan, Scan, SizeScan, TOP_N,
+    bucket_roots, notice_after_run, NoticeCtx, NoticeStore, PduScan, Scan, SizeScan, TOP_N,
 };
 
 /// Midday UTC; same-day Runs are a minute apart, so they share a local date
@@ -120,8 +120,14 @@ impl World {
             ..Config::default()
         };
         let guard = Guard::builtin(&home, &tmp.path().join("scratch"), 501);
-        let bucket_roots = guard.allow_roots().to_vec();
+        let bucket_roots = bucket_roots(guard.allow_roots(), &home);
         assert!(bucket_roots.contains(&home.join(".cache/uv")));
+        // ~/code is allowed (for ignored target/ dirs) but is no Bucket root.
+        let code = home.join(TARGET_ROOT);
+        assert!(guard.allow_roots().contains(&code));
+        let code_canonical = code.canonicalize().unwrap();
+        assert!(!bucket_roots.contains(&code));
+        assert!(!bucket_roots.contains(&code_canonical));
         World {
             log: RunLog::new(home.join("Library/Logs/claude-janitor/runs.jsonl")),
             store: NoticeStore::new(home.join("Library/Logs/claude-janitor/unreachable.json")),
@@ -341,4 +347,19 @@ fn unreadable_folders_are_counted_and_reported() {
     assert_eq!(notice.unreadable, 1);
     let text = format_unreachable(&notice, &w.home);
     assert!(text.contains("1 folders could not be read"), "{text}");
+}
+
+#[test]
+fn folders_under_the_build_target_root_are_still_listed() {
+    let w = World::new();
+    let rec = w.run(LOW, at(NOON));
+    let notice = w
+        .hook(&rec, &PduScan, &FakeNotifier::default(), at(NOON))
+        .unwrap();
+    let notes = w.home.join(TARGET_ROOT).join("notes");
+    assert!(
+        notice.dirs.iter().any(|d| d.path == notes),
+        "{:?}",
+        notice.dirs
+    );
 }

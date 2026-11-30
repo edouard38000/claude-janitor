@@ -24,6 +24,7 @@ use parallel_disk_usage::size::Bytes;
 use parallel_disk_usage::tree_builder::{Info, TreeBuilder};
 use serde::{Deserialize, Serialize};
 
+use crate::guard::{HOME_ALLOW_ROOTS, TARGET_ROOT};
 use crate::notify::{Notifier, TITLE};
 use crate::report::gb;
 use crate::runlog::RunRecord;
@@ -35,6 +36,19 @@ pub const TOP_N: usize = 10;
 pub const MAX_DEPTH: usize = 4;
 /// How many folders the notification itself names; `report` shows them all.
 pub const NOTIFY_NAMES: usize = 3;
+
+/// The folders the can't-free scan skips: every built-in Guard allow root, as
+/// given and as spelled under `home`, except the build-target root (`~/code`).
+/// That root is allowed only so the Guard can pass an ignored `target/` inside
+/// it; the rest of `~/code` is no Bucket, so it stays in the list.
+pub fn bucket_roots(allow_roots: &[PathBuf], home: &Path) -> Vec<PathBuf> {
+    let code = home.join(TARGET_ROOT);
+    let code_canonical = code.canonicalize().ok();
+    let mut roots: Vec<PathBuf> = allow_roots.to_vec();
+    roots.extend(HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)));
+    roots.retain(|r| *r != code && Some(r) != code_canonical.as_ref());
+    roots
+}
 
 /// One folder and its size on disk, Bucket roots inside it not counted.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
