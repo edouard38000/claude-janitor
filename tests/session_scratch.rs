@@ -15,6 +15,7 @@ use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::Guard;
+use claude_janitor::in_use::{CargoQueue, InUseCheck, Proc, Processes, QueueWorker};
 use claude_janitor::runlog::{RunLog, RunRecord};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::{OpenFiles, ProcessTable, SessionScratch};
@@ -61,6 +62,19 @@ struct FakeOpen(HashSet<PathBuf>);
 impl OpenFiles for FakeOpen {
     fn in_use(&self, dir: &Path) -> bool {
         self.0.iter().any(|p| p.starts_with(dir))
+    }
+}
+
+/// No process works in the fixtures and no build is queued.
+struct NoWorkers;
+impl Processes for NoWorkers {
+    fn list(&self) -> io::Result<Vec<Proc>> {
+        Ok(vec![])
+    }
+}
+impl CargoQueue for NoWorkers {
+    fn workers(&self, _: &[Proc]) -> io::Result<Vec<QueueWorker>> {
+        Ok(vec![])
     }
 }
 
@@ -147,8 +161,13 @@ impl World {
     fn run(&self, procs: &FakeProcs, open: &FakeOpen, dry_run: bool) -> RunRecord {
         let bucket = SessionScratch {
             root: self.root.clone(),
+        };
+        let in_use = InUseCheck {
             procs,
             open_files: open,
+            processes: &NoWorkers,
+            cargo_queue: &NoWorkers,
+            sessions_root: self.root.clone(),
         };
         Runner {
             config: &self.config,
@@ -156,6 +175,7 @@ impl World {
             clock: &FixedClock(self.now),
             guard: &self.guard,
             commands: &NoCommands,
+            in_use: &in_use,
             buckets: vec![Box::new(bucket)],
             log: &self.log,
             lock_path: self.lock.clone(),

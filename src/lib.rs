@@ -11,6 +11,7 @@ pub mod command;
 pub mod config;
 pub mod disk;
 pub mod guard;
+pub mod in_use;
 pub mod launchd;
 pub mod lock;
 pub mod notify;

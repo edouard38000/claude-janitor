@@ -7,20 +7,15 @@
 //! the project-slug directories themselves are never deleted, and a slug or
 //! session entry that is a symlink is skipped.
 //!
-//! The liveness rule: a session folder is deletable only if all three hold:
+//! A session folder is deleted only if it is Idle by the shared In-use check
+//! ([`crate::in_use`]: no live session in its uuid, no process working or
+//! holding a file open in it, no cargo-queue build in it) and nothing inside,
+//! the folder itself included, was modified in the last [`MIN_IDLE`] (the
+//! newest mtime in the tree, symlinks never followed; an unreadable entry
+//! counts as modified now).
 //!
-//! 1. its uuid appears in no running process's full argv (a live session runs
-//!    as `…/MacOS/claude … --resume=<uuid>` or `--session-id <uuid>`, and a
-//!    `disclaimer` wrapper carries the same args; any occurrence of the uuid
-//!    in any command line counts, whatever the flag);
-//! 2. no process has a file open under it (`lsof +D`; any lsof error counts
-//!    as "in use");
-//! 3. nothing inside, the folder itself included, was modified in the last
-//!    [`MIN_IDLE`] (the newest mtime in the tree, symlinks never followed; an
-//!    unreadable entry counts as modified now).
-//!
-//! If the process listing fails, the Bucket plans nothing that Run. All three
-//! checks run again, with a fresh process listing, right before each deletion,
+//! If the process listing fails, the Bucket plans nothing that Run. Both
+//! checks run again, with a fresh In-use scan, right before each deletion,
 //! which goes through the Guard.
 
 use std::fs;
@@ -31,83 +26,13 @@ use std::time::{Duration, SystemTime};
 use anyhow::Context;
 
 use crate::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
-use crate::command::{CommandRunner, CommandSpec, SystemRunner};
 use crate::config::SESSION_SCRATCH;
 use crate::guard::RemoveError;
+use crate::in_use::InUseScan;
+pub use crate::in_use::{is_uuid, Lsof, OpenFiles, ProcessTable, PsTable};
 
 /// A session folder must have been idle this long to be deleted.
 pub const MIN_IDLE: Duration = Duration::from_secs(48 * 3600);
-
-/// The running processes' full command lines.
-pub trait ProcessTable {
-    /// One string per process: its full argv as `ps` shows it. An error means
-    /// liveness can't be known, so nothing is deleted.
-    fn command_lines(&self) -> io::Result<Vec<String>>;
-}
-
-/// Whether any process has a file open under a directory.
-pub trait OpenFiles {
-    /// `true` if some process has a file open under `dir`, or if that can't
-    /// be determined.
-    fn in_use(&self, dir: &Path) -> bool;
-}
-
-/// `ps -axww -o pid=,command=` (macOS `/bin/ps`): every process, full argv.
-pub struct PsTable;
-
-impl ProcessTable for PsTable {
-    fn command_lines(&self) -> io::Result<Vec<String>> {
-        let out = SystemRunner.run(&CommandSpec {
-            program: "/bin/ps".into(),
-            args: vec!["-axww".into(), "-o".into(), "pid=,command=".into()],
-            timeout: Duration::from_secs(60),
-            abort_on_stderr: vec![],
-        })?;
-        if out.timed_out || out.status != Some(0) {
-            return Err(io::Error::other(format!(
-                "ps failed ({:?}): {}",
-                out.status,
-                out.stderr.trim()
-            )));
-        }
-        let lines: Vec<String> = out.stdout.lines().map(str::to_string).collect();
-        if lines.is_empty() {
-            // ps always lists at least itself.
-            return Err(io::Error::other("ps listed no processes"));
-        }
-        Ok(lines)
-    }
-}
-
-/// `lsof -nP +D <dir>` (macOS `/usr/sbin/lsof`). lsof exits 1 with no output
-/// when nothing is open; anything else (output, a warning on stderr, another
-/// exit code, a timeout, lsof missing) counts as "in use".
-pub struct Lsof;
-
-impl OpenFiles for Lsof {
-    fn in_use(&self, dir: &Path) -> bool {
-        let out = SystemRunner.run(&CommandSpec {
-            program: "/usr/sbin/lsof".into(),
-            args: vec!["-nP".into(), "+D".into(), dir.to_string_lossy().into()],
-            timeout: Duration::from_secs(120),
-            abort_on_stderr: vec![],
-        });
-        !matches!(out, Ok(o) if !o.timed_out
-            && o.status == Some(1)
-            && o.stdout.trim().is_empty()
-            && o.stderr.trim().is_empty())
-    }
-}
-
-/// `8-4-4-4-12` hex digits.
-pub fn is_uuid(name: &str) -> bool {
-    let b = name.as_bytes();
-    b.len() == 36
-        && b.iter().enumerate().all(|(i, c)| match i {
-            8 | 13 | 18 | 23 => *c == b'-',
-            _ => c.is_ascii_hexdigit(),
-        })
-}
 
 /// The newest mtime of `p` and everything under it, never following
 /// symlinks. Errors bubble up (the caller treats them as "recent").
@@ -122,20 +47,18 @@ fn newest_mtime(p: &Path) -> io::Result<SystemTime> {
     Ok(newest)
 }
 
-pub struct SessionScratch<'a> {
+pub struct SessionScratch {
     /// `/private/tmp/claude-<uid>` in production.
     pub root: PathBuf,
-    pub procs: &'a dyn ProcessTable,
-    pub open_files: &'a dyn OpenFiles,
 }
 
-/// A session folder that passed the liveness rule at plan time.
+/// A session folder that was Idle and old enough at plan time.
 struct Candidate {
     newest: SystemTime,
     path: PathBuf,
 }
 
-impl SessionScratch<'_> {
+impl SessionScratch {
     /// Every `<slug>/<uuid>` directory under the root (no symlinks).
     fn session_dirs(&self) -> io::Result<Vec<(String, PathBuf)>> {
         let mut found = Vec::new();
@@ -165,45 +88,30 @@ impl SessionScratch<'_> {
     }
 
     /// `None` if the folder may go; otherwise why it is kept.
-    fn keep_reason(
-        &self,
-        uuid: &str,
-        dir: &Path,
-        command_lines: &[String],
-        now: SystemTime,
-    ) -> Option<String> {
-        if command_lines
-            .iter()
-            .any(|l| l.to_ascii_lowercase().contains(uuid))
-        {
-            return Some("session is running".into());
-        }
+    fn keep_reason(&self, dir: &Path, scan: &InUseScan, now: SystemTime) -> Option<String> {
         let cutoff = now.checked_sub(MIN_IDLE).unwrap_or(SystemTime::UNIX_EPOCH);
         match newest_mtime(dir) {
             Ok(t) if t < cutoff => {}
             Ok(_) => return Some("modified in the last 48 hours".into()),
             Err(e) => return Some(format!("could not read mtimes: {e}")),
         }
-        if self.open_files.in_use(dir) {
-            return Some("a process has a file open under it".into());
-        }
-        None
+        scan.keep_reason(dir)
     }
 
-    fn candidates(&self, now: SystemTime) -> anyhow::Result<Vec<Candidate>> {
+    fn candidates(&self, ctx: &Ctx) -> anyhow::Result<Vec<Candidate>> {
         let dirs = self
             .session_dirs()
             .with_context(|| format!("listing {}", self.root.display()))?;
         if dirs.is_empty() {
             return Ok(Vec::new());
         }
-        let lines = self
-            .procs
-            .command_lines()
+        let scan = ctx
+            .in_use
+            .scan()
             .context("listing processes; no session folder deleted this Run")?;
         let mut out: Vec<Candidate> = dirs
             .into_iter()
-            .filter(|(uuid, dir)| self.keep_reason(uuid, dir, &lines, now).is_none())
+            .filter(|(_, dir)| self.keep_reason(dir, &scan, ctx.now).is_none())
             .filter_map(|(_, path)| {
                 Some(Candidate {
                     newest: newest_mtime(&path).ok()?,
@@ -216,7 +124,7 @@ impl SessionScratch<'_> {
     }
 }
 
-impl Bucket for SessionScratch<'_> {
+impl Bucket for SessionScratch {
     fn name(&self) -> &'static str {
         SESSION_SCRATCH
     }
@@ -224,7 +132,7 @@ impl Bucket for SessionScratch<'_> {
     /// Idle session folders, oldest first.
     fn plan(&self, ctx: &Ctx) -> anyhow::Result<Vec<Action>> {
         Ok(self
-            .candidates(ctx.now)?
+            .candidates(ctx)?
             .into_iter()
             .map(|c| Action {
                 bucket: SESSION_SCRATCH.into(),
@@ -252,12 +160,12 @@ impl Bucket for SessionScratch<'_> {
         if !is_uuid(&uuid) {
             return skipped("not a session folder".into());
         }
-        // Re-check liveness: the plan may be minutes old.
-        let lines = match self.procs.command_lines() {
-            Ok(l) => l,
+        // Check again: the plan may be minutes old.
+        let scan = match ctx.in_use.scan() {
+            Ok(s) => s,
             Err(e) => return skipped(format!("could not list processes: {e}")),
         };
-        if let Some(why) = self.keep_reason(&uuid, path, &lines, ctx.now) {
+        if let Some(why) = self.keep_reason(path, &scan, ctx.now) {
             return skipped(why);
         }
         match ctx.guard.remove(path) {
@@ -277,20 +185,5 @@ impl Bucket for SessionScratch<'_> {
                 outcome: Outcome::Failed(source.to_string()),
             },
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn uuids() {
-        assert!(is_uuid("0f00d5e8-3e2b-4dc9-b1f5-faaa910d747b"));
-        assert!(is_uuid("0F00D5E8-3E2B-4DC9-B1F5-FAAA910D747B"));
-        assert!(!is_uuid("0f00d5e8-3e2b-4dc9-b1f5-faaa910d747"));
-        assert!(!is_uuid("0f00d5e8x3e2b-4dc9-b1f5-faaa910d747b"));
-        assert!(!is_uuid("scratchpad"));
-        assert!(!is_uuid("-home-edouard-code-x"));
     }
 }

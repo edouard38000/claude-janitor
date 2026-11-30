@@ -1,0 +1,601 @@
+//! The In-use check, shared by every Bucket: is this path needed right now?
+//!
+//! A path is **Idle** only if all of these hold:
+//!
+//! 1. no live Claude session works inside it, or holds it: a session is live
+//!    when its uuid appears in a running process's full argv (`ps`); the path
+//!    is in use if it overlaps that session's scratch folder
+//!    (`<sessions root>/<project-slug>/<uuid>`) or the folder the session works
+//!    in (decoded from the project slug, conservatively);
+//! 2. no process's cwd is inside it (sysinfo);
+//! 3. no cargo-queue slot holder or waiter builds inside it, or in a folder
+//!    that contains it (its cwd, `--manifest-path`, `--target-dir`, `-C`);
+//! 4. no process has a file open under it (`lsof +D`).
+//!
+//! Any probe error means "in use". Probes sit behind traits so tests fake
+//! them; the check reaches Buckets through the Run context
+//! ([`crate::bucket::Ctx::in_use`]).
+//!
+//! A Bucket takes one [`InUseScan`] (one process listing) and checks many
+//! paths against it, then checks again with a fresh scan right before each
+//! deletion.
+
+use std::collections::BTreeSet;
+use std::ffi::OsStr;
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::command::{CommandRunner, CommandSpec, SystemRunner};
+
+/// The running processes' full command lines.
+pub trait ProcessTable {
+    /// One string per process: its full argv as `ps` shows it. An error means
+    /// no path can be shown Idle, so nothing is deleted.
+    fn command_lines(&self) -> io::Result<Vec<String>>;
+}
+
+/// Whether any process has a file open under a directory.
+pub trait OpenFiles {
+    /// `true` if some process has a file open under `dir`, or if that can't
+    /// be determined.
+    fn in_use(&self, dir: &Path) -> bool;
+}
+
+/// One running process: its pid, cwd (when readable) and argv.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub cwd: Option<PathBuf>,
+    pub cmd: Vec<String>,
+}
+
+/// Every running process with its cwd and argv.
+pub trait Processes {
+    fn list(&self) -> io::Result<Vec<Proc>>;
+}
+
+/// Who holds or waits for a cargo-queue compile slot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueueWorker {
+    pub pid: u32,
+    /// `true` for a slot holder, `false` for a waiter.
+    pub holder: bool,
+    /// Every folder its build works in.
+    pub dirs: Vec<PathBuf>,
+}
+
+/// The cargo-queue's slot holders and waiters.
+pub trait CargoQueue {
+    /// `procs` is this scan's process list.
+    fn workers(&self, procs: &[Proc]) -> io::Result<Vec<QueueWorker>>;
+}
+
+/// `ps -axww -o pid=,command=` (macOS `/bin/ps`): every process, full argv.
+pub struct PsTable;
+
+impl ProcessTable for PsTable {
+    fn command_lines(&self) -> io::Result<Vec<String>> {
+        let out = SystemRunner.run(&CommandSpec {
+            program: "/bin/ps".into(),
+            args: vec!["-axww".into(), "-o".into(), "pid=,command=".into()],
+            timeout: Duration::from_secs(60),
+            abort_on_stderr: vec![],
+        })?;
+        if out.timed_out || out.status != Some(0) {
+            return Err(io::Error::other(format!(
+                "ps failed ({:?}): {}",
+                out.status,
+                out.stderr.trim()
+            )));
+        }
+        let lines: Vec<String> = out.stdout.lines().map(str::to_string).collect();
+        if lines.is_empty() {
+            // ps always lists at least itself.
+            return Err(io::Error::other("ps listed no processes"));
+        }
+        Ok(lines)
+    }
+}
+
+/// `lsof -nP +D <dir>` (macOS `/usr/sbin/lsof`). lsof exits 1 with no output
+/// when nothing is open; anything else (output, a warning on stderr, another
+/// exit code, a timeout, lsof missing) counts as "in use".
+pub struct Lsof;
+
+impl OpenFiles for Lsof {
+    fn in_use(&self, dir: &Path) -> bool {
+        let out = SystemRunner.run(&CommandSpec {
+            program: "/usr/sbin/lsof".into(),
+            args: vec!["-nP".into(), "+D".into(), dir.to_string_lossy().into()],
+            timeout: Duration::from_secs(120),
+            abort_on_stderr: vec![],
+        });
+        !matches!(out, Ok(o) if !o.timed_out
+            && o.status == Some(1)
+            && o.stdout.trim().is_empty()
+            && o.stderr.trim().is_empty())
+    }
+}
+
+/// Process cwds and argv from sysinfo. This process itself is left out.
+pub struct SysProcesses;
+
+impl Processes for SysProcesses {
+    fn list(&self) -> io::Result<Vec<Proc>> {
+        use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System, UpdateKind};
+        let mut sys = System::new().map_err(|e| io::Error::other(format!("sysinfo: {e}")))?;
+        sys.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing()
+                .with_cwd(UpdateKind::Always)
+                .with_cmd(UpdateKind::Always),
+        );
+        let me = std::process::id();
+        let procs: Vec<Proc> = sys
+            .processes()
+            .values()
+            .filter(|p| p.pid().as_u32() != me)
+            .map(|p| Proc {
+                pid: p.pid().as_u32(),
+                cwd: p.cwd().map(Path::to_path_buf),
+                cmd: p
+                    .cmd()
+                    .iter()
+                    .map(|a| a.to_string_lossy().into_owned())
+                    .collect(),
+            })
+            .collect();
+        if procs.is_empty() {
+            return Err(io::Error::other("sysinfo listed no processes"));
+        }
+        Ok(procs)
+    }
+}
+
+/// cargo-queue's state as its script (`~/.claude/scripts/cargo-queue`) keeps
+/// it in `dir` (`~/.cache/cargo-queue`):
+///
+/// - a holder writes `slot-<n>.lock.who` = `pid <pid> since <date> in <cwd>:
+///   cargo <args>` when it takes a slot, then execs into cargo with the same
+///   pid. The file is never removed, so it counts only while that pid runs.
+/// - a waiter is not written anywhere: it is the perl process running the
+///   cargo-queue script (`perl …/cargo build …`) that has not exec'd yet. It is
+///   read from the process list, with its cwd.
+pub struct CargoQueueFiles {
+    pub dir: PathBuf,
+}
+
+/// `pid <pid> since <date> in <cwd>: cargo <args>` -> (pid, cwd, args).
+pub fn parse_who(text: &str) -> Option<(u32, PathBuf, String)> {
+    let rest = text.trim_end_matches('\n').strip_prefix("pid ")?;
+    let (pid, rest) = rest.split_once(" since ")?;
+    let pid = pid.parse().ok()?;
+    let (_date, rest) = rest.split_once(" in ")?;
+    let (cwd, args) = rest.split_once(": cargo")?;
+    if !cwd.starts_with('/') {
+        return None;
+    }
+    Some((pid, PathBuf::from(cwd), args.trim().to_string()))
+}
+
+fn base_name(arg: &str) -> &str {
+    Path::new(arg)
+        .file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or(arg)
+}
+
+/// A perl process running the cargo-queue script, still waiting for a slot.
+fn is_waiter(cmd: &[String]) -> bool {
+    let Some(first) = cmd.first() else {
+        return false;
+    };
+    if !base_name(first).starts_with("perl") {
+        return false;
+    }
+    let mut rest = cmd[1..].iter().skip_while(|a| a.starts_with('-'));
+    let Some(script) = rest.next() else {
+        return false;
+    };
+    // `cargo-queue status` (and `cargo queue status`) never builds.
+    let next = rest.next().map(String::as_str);
+    matches!(base_name(script), "cargo" | "cargo-queue") && next != Some("status")
+}
+
+/// Folders a cargo command builds in: its cwd, plus `--manifest-path`'s
+/// folder, `--target-dir` and `-C`, resolved against the cwd.
+fn build_dirs(cwd: Option<&Path>, args: &[String]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = cwd.map(Path::to_path_buf).into_iter().collect();
+    let resolve = |v: &str| match cwd {
+        Some(c) => c.join(v),
+        None => PathBuf::from(v),
+    };
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        let (flag, value) = match a.split_once('=') {
+            Some((f, v)) if f.starts_with("--") => (f, Some(v.to_string())),
+            _ => (a.as_str(), None),
+        };
+        if !matches!(flag, "--manifest-path" | "--target-dir" | "-C") {
+            continue;
+        }
+        let Some(v) = value.or_else(|| it.next().cloned()) else {
+            continue;
+        };
+        let p = resolve(&v);
+        if flag == "--manifest-path" {
+            if let Some(parent) = p.parent() {
+                dirs.push(parent.to_path_buf());
+            }
+        } else {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+impl CargoQueue for CargoQueueFiles {
+    fn workers(&self, procs: &[Proc]) -> io::Result<Vec<QueueWorker>> {
+        let mut out = Vec::new();
+        let entries = match fs::read_dir(&self.dir) {
+            Ok(e) => Some(e),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        for entry in entries.into_iter().flatten() {
+            let entry = entry?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !(name.starts_with("slot-") && name.ends_with(".lock.who")) {
+                continue;
+            }
+            let text = fs::read_to_string(entry.path())?;
+            let (pid, cwd, args) = parse_who(&text).ok_or_else(|| {
+                io::Error::other(format!("unreadable {}: {text:?}", entry.path().display()))
+            })?;
+            // A stale file: its pid no longer runs.
+            let Some(p) = procs.iter().find(|p| p.pid == pid) else {
+                continue;
+            };
+            let args: Vec<String> = args.split_whitespace().map(str::to_string).collect();
+            let mut dirs = build_dirs(Some(&cwd), &args);
+            dirs.extend(build_dirs(p.cwd.as_deref(), &p.cmd));
+            out.push(QueueWorker {
+                pid,
+                holder: true,
+                dirs,
+            });
+        }
+        for p in procs.iter().filter(|p| is_waiter(&p.cmd)) {
+            out.push(QueueWorker {
+                pid: p.pid,
+                holder: false,
+                dirs: build_dirs(p.cwd.as_deref(), &p.cmd),
+            });
+        }
+        Ok(out)
+    }
+}
+
+/// `8-4-4-4-12` hex digits.
+pub fn is_uuid(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.len() == 36
+        && b.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+}
+
+/// Every uuid (lowercase) appearing anywhere in the command lines.
+fn uuids_in(lines: &[String]) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    for line in lines {
+        let l = line.to_ascii_lowercase();
+        let b = l.as_bytes();
+        for i in 0..b.len().saturating_sub(35) {
+            if let Some(w) = l.get(i..i + 36) {
+                if is_uuid(w) {
+                    found.insert(w.to_string());
+                }
+            }
+        }
+    }
+    found
+}
+
+/// A path as a Claude project slug, normalised: every char that is not an
+/// ASCII letter or digit becomes `-` (Claude turns at least `/` into `-`;
+/// normalising more on both sides only makes the check match more often).
+fn slug_of(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
+}
+
+/// `a` equals `b` or continues it at a `-` boundary.
+fn slug_within(a: &str, b: &str) -> bool {
+    a.strip_prefix(b)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || b.ends_with('-'))
+}
+
+/// One folder is inside the other (or they are the same).
+fn overlaps(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
+}
+
+/// A live Claude session: its uuid, its scratch folder and project slug.
+struct LiveSession {
+    uuid: String,
+    folder: PathBuf,
+    slug: String,
+}
+
+/// The In-use check: its probes and where Claude keeps session folders.
+pub struct InUseCheck<'a> {
+    pub procs: &'a dyn ProcessTable,
+    pub open_files: &'a dyn OpenFiles,
+    pub processes: &'a dyn Processes,
+    pub cargo_queue: &'a dyn CargoQueue,
+    /// `/private/tmp/claude-<uid>` in production.
+    pub sessions_root: PathBuf,
+}
+
+/// One snapshot of the processes, checked against any number of paths.
+pub struct InUseScan<'a> {
+    open_files: &'a dyn OpenFiles,
+    live_uuids: BTreeSet<String>,
+    sessions: Result<Vec<LiveSession>, String>,
+    processes: Result<Vec<Proc>, String>,
+    workers: Result<Vec<QueueWorker>, String>,
+}
+
+impl InUseCheck<'_> {
+    /// Take a snapshot. Fails only when the process listing (`ps`) fails;
+    /// any other probe error is kept and makes every path count as in use.
+    pub fn scan(&self) -> io::Result<InUseScan<'_>> {
+        let lines = self.procs.command_lines()?;
+        let live_uuids = uuids_in(&lines);
+        let sessions = self
+            .live_sessions(&live_uuids)
+            .map_err(|e| format!("could not list session folders: {e}"));
+        let processes = self.processes.list().map_err(|e| e.to_string());
+        let workers = match &processes {
+            Ok(p) => self
+                .cargo_queue
+                .workers(p)
+                .map_err(|e| format!("could not read cargo-queue: {e}")),
+            Err(e) => Err(format!("could not read cargo-queue: {e}")),
+        };
+        Ok(InUseScan {
+            open_files: self.open_files,
+            live_uuids,
+            sessions,
+            processes: processes.map_err(|e| format!("could not list process cwds: {e}")),
+            workers,
+        })
+    }
+
+    /// `None` if `path` is Idle right now; otherwise why it is in use. Takes a
+    /// fresh scan; a failing scan counts as in use.
+    pub fn keep_reason(&self, path: &Path) -> Option<String> {
+        match self.scan() {
+            Ok(scan) => scan.keep_reason(path),
+            Err(e) => Some(format!("could not list processes: {e}")),
+        }
+    }
+
+    /// Whether `path` is Idle right now.
+    pub fn is_idle(&self, path: &Path) -> bool {
+        self.keep_reason(path).is_none()
+    }
+
+    /// Session folders `<root>/<slug>/<uuid>` of live sessions.
+    fn live_sessions(&self, live: &BTreeSet<String>) -> io::Result<Vec<LiveSession>> {
+        let mut out = Vec::new();
+        if live.is_empty() {
+            return Ok(out);
+        }
+        let slugs = match fs::read_dir(&self.sessions_root) {
+            Ok(s) => s,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e),
+        };
+        for slug in slugs {
+            let slug = slug?;
+            if !slug.file_type()?.is_dir() {
+                continue;
+            }
+            let Ok(sessions) = fs::read_dir(slug.path()) else {
+                continue;
+            };
+            for s in sessions.flatten() {
+                let uuid = s.file_name().to_string_lossy().to_ascii_lowercase();
+                if live.contains(&uuid) {
+                    out.push(LiveSession {
+                        uuid,
+                        folder: s.path(),
+                        slug: slug_of(&slug.file_name().to_string_lossy()),
+                    });
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+impl InUseScan<'_> {
+    /// `None` if `path` is Idle in this snapshot; otherwise why it is in use.
+    pub fn keep_reason(&self, path: &Path) -> Option<String> {
+        let mut forms = vec![path.to_path_buf()];
+        if let Ok(c) = fs::canonicalize(path) {
+            if c != path {
+                forms.push(c);
+            }
+        }
+
+        // 1. Live Claude sessions.
+        let in_live_folder = forms.iter().any(|p| {
+            p.components().any(|c| {
+                let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
+                is_uuid(&name) && self.live_uuids.contains(&name)
+            })
+        });
+        if in_live_folder {
+            return Some("session is running".into());
+        }
+        let sessions = match &self.sessions {
+            Ok(s) => s,
+            Err(e) => return Some(e.clone()),
+        };
+        for s in sessions {
+            if forms.iter().any(|p| overlaps(p, &s.folder)) {
+                return Some("session is running".into());
+            }
+            for p in &forms {
+                let ps = slug_of(&p.to_string_lossy());
+                if slug_within(&s.slug, &ps) || slug_within(&ps, &s.slug) {
+                    return Some(format!(
+                        "live Claude session {} works in or around it",
+                        s.uuid
+                    ));
+                }
+            }
+        }
+
+        // 2. Process cwds.
+        let procs = match &self.processes {
+            Ok(p) => p,
+            Err(e) => return Some(e.clone()),
+        };
+        for p in procs {
+            if let Some(cwd) = &p.cwd {
+                if forms.iter().any(|f| cwd.starts_with(f)) {
+                    return Some(format!("process {} works inside it", p.pid));
+                }
+            }
+        }
+
+        // 3. cargo-queue holders and waiters.
+        let workers = match &self.workers {
+            Ok(w) => w,
+            Err(e) => return Some(e.clone()),
+        };
+        for w in workers {
+            if w.dirs.iter().any(|d| forms.iter().any(|f| overlaps(f, d))) {
+                return Some(if w.holder {
+                    format!("cargo-queue slot holder {} builds in or around it", w.pid)
+                } else {
+                    format!(
+                        "cargo-queue waiter {} waits to build in or around it",
+                        w.pid
+                    )
+                });
+            }
+        }
+
+        // 4. Open files (slowest, last).
+        if forms.iter().any(|p| self.open_files.in_use(p)) {
+            return Some("a process has a file open under it".into());
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|a| a.to_string()).collect()
+    }
+
+    #[test]
+    fn uuids() {
+        assert!(is_uuid("0f00d5e8-3e2b-4dc9-b1f5-faaa910d747b"));
+        assert!(is_uuid("0F00D5E8-3E2B-4DC9-B1F5-FAAA910D747B"));
+        assert!(!is_uuid("0f00d5e8-3e2b-4dc9-b1f5-faaa910d747"));
+        assert!(!is_uuid("0f00d5e8x3e2b-4dc9-b1f5-faaa910d747b"));
+        assert!(!is_uuid("scratchpad"));
+        assert!(!is_uuid("-home-edouard-code-x"));
+    }
+
+    #[test]
+    fn uuids_are_found_anywhere_in_a_line() {
+        let found = uuids_in(&s(&[
+            "1 claude --resume=0F00D5E8-3E2B-4DC9-B1F5-FAAA910D747B --x",
+            "2 é claude 1ae693be-3e8f-4fdf-8a2e-9718535bd949",
+            "3 short",
+        ]));
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            s(&[
+                "0f00d5e8-3e2b-4dc9-b1f5-faaa910d747b",
+                "1ae693be-3e8f-4fdf-8a2e-9718535bd949"
+            ])
+        );
+    }
+
+    #[test]
+    fn who_files_parse() {
+        assert_eq!(
+            parse_who(
+                "pid 72628 since Mon Nov 30 13:59:02 2026 in /Users/e/code/wt/x-1: cargo test -p a\n"
+            ),
+            Some((72628, PathBuf::from("/Users/e/code/wt/x-1"), "test -p a".into()))
+        );
+        assert_eq!(parse_who("garbage"), None);
+        assert_eq!(parse_who("pid x since d in /a: cargo b"), None);
+        assert_eq!(parse_who("pid 1 since d in rel: cargo b"), None);
+    }
+
+    #[test]
+    fn waiters_are_perl_running_the_queue_script() {
+        assert!(is_waiter(&s(&[
+            "/usr/bin/perl",
+            "/Users/e/.local/bin/cargo",
+            "build"
+        ])));
+        assert!(is_waiter(&s(&["perl", "-w", "/x/cargo-queue", "test"])));
+        assert!(!is_waiter(&s(&["perl", "/x/cargo-queue", "status"])));
+        assert!(!is_waiter(&s(&["/x/cargo", "build"])));
+        assert!(!is_waiter(&s(&["perl", "/x/other.pl"])));
+        assert!(!is_waiter(&[]));
+    }
+
+    #[test]
+    fn build_dirs_follow_manifest_and_target_flags() {
+        let dirs = build_dirs(
+            Some(Path::new("/w")),
+            &s(&[
+                "build",
+                "--manifest-path",
+                "sub/Cargo.toml",
+                "--target-dir=/t",
+                "-C",
+                "/c",
+            ]),
+        );
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/w"),
+                PathBuf::from("/w/sub"),
+                PathBuf::from("/t"),
+                PathBuf::from("/c")
+            ]
+        );
+    }
+
+    #[test]
+    fn slugs_match_at_boundaries() {
+        let code = slug_of("/Users/e/code");
+        assert_eq!(code, "-Users-e-code");
+        assert!(slug_within("-Users-e-code-x", &code));
+        assert!(slug_within(&code, &code));
+        assert!(!slug_within("-Users-e-codex", &code));
+        assert!(slug_within("-Users-e", "-"));
+    }
+}
