@@ -28,8 +28,8 @@ use anyhow::Context;
 use crate::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
 use crate::config::SESSION_SCRATCH;
 use crate::guard::RemoveError;
-use crate::in_use::InUseScan;
-pub use crate::in_use::{is_uuid, Lsof, OpenFiles, ProcessTable, PsTable};
+use crate::in_use::{is_uuid, InUseScan};
+pub use crate::in_use::{OpenFiles, ProcessTable};
 
 /// A session folder must have been idle this long to be deleted.
 pub const MIN_IDLE: Duration = Duration::from_secs(48 * 3600);

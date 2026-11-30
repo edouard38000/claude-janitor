@@ -200,9 +200,14 @@ fn is_waiter(cmd: &[String]) -> bool {
     let Some(script) = rest.next() else {
         return false;
     };
-    // `cargo-queue status` (and `cargo queue status`) never builds.
+    // `cargo-queue status` and `cargo queue status` never build.
     let next = rest.next().map(String::as_str);
-    matches!(base_name(script), "cargo" | "cargo-queue") && next != Some("status")
+    let status = match next {
+        Some("status") => true,
+        Some("queue") => rest.next().map(String::as_str) == Some("status"),
+        _ => false,
+    };
+    matches!(base_name(script), "cargo" | "cargo-queue") && !status
 }
 
 /// Folders a cargo command builds in: its cwd, plus `--manifest-path`'s
@@ -316,6 +321,17 @@ fn slug_of(s: &str) -> String {
 }
 
 /// `a` equals `b` or continues it at a `-` boundary.
+/// A session working this shallow (`/`, `/Users`, the home dir, `/private/tmp`)
+/// does not protect every folder under it: it would block every Bucket.
+/// Deeper sessions do (a session in `~/code/x` protects `~/code/x/target`).
+const MIN_SESSION_DEPTH: usize = 3;
+
+/// Path components a slug stands for (dashes inside names count too, which
+/// only makes the session protect more).
+fn slug_depth(slug: &str) -> usize {
+    slug.split('-').filter(|c| !c.is_empty()).count()
+}
+
 fn slug_within(a: &str, b: &str) -> bool {
     a.strip_prefix(b)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || b.ends_with('-'))
@@ -387,11 +403,6 @@ impl InUseCheck<'_> {
         }
     }
 
-    /// Whether `path` is Idle right now.
-    pub fn is_idle(&self, path: &Path) -> bool {
-        self.keep_reason(path).is_none()
-    }
-
     /// Session folders `<root>/<slug>/<uuid>` of live sessions.
     fn live_sessions(&self, live: &BTreeSet<String>) -> io::Result<Vec<LiveSession>> {
         let mut out = Vec::new();
@@ -456,7 +467,10 @@ impl InUseScan<'_> {
             }
             for p in &forms {
                 let ps = slug_of(&p.to_string_lossy());
-                if slug_within(&s.slug, &ps) || slug_within(&ps, &s.slug) {
+                let session_in_path = slug_within(&s.slug, &ps);
+                let path_in_session =
+                    slug_depth(&s.slug) >= MIN_SESSION_DEPTH && slug_within(&ps, &s.slug);
+                if session_in_path || path_in_session {
                     return Some(format!(
                         "live Claude session {} works in or around it",
                         s.uuid
@@ -560,6 +574,7 @@ mod tests {
         ])));
         assert!(is_waiter(&s(&["perl", "-w", "/x/cargo-queue", "test"])));
         assert!(!is_waiter(&s(&["perl", "/x/cargo-queue", "status"])));
+        assert!(!is_waiter(&s(&["perl", "/x/cargo", "queue", "status"])));
         assert!(!is_waiter(&s(&["/x/cargo", "build"])));
         assert!(!is_waiter(&s(&["perl", "/x/other.pl"])));
         assert!(!is_waiter(&[]));
@@ -597,5 +612,8 @@ mod tests {
         assert!(slug_within(&code, &code));
         assert!(!slug_within("-Users-e-codex", &code));
         assert!(slug_within("-Users-e", "-"));
+        assert_eq!(slug_depth("-"), 0);
+        assert_eq!(slug_depth("-Users-e"), 2);
+        assert_eq!(slug_depth("-Users-e-code"), 3);
     }
 }

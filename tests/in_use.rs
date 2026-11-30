@@ -288,6 +288,17 @@ fn a_dir_where_a_live_session_works_is_in_use() {
     let why = check(&f.target).unwrap();
     assert!(why.contains(LIVE), "{why}");
     assert!(check(&f.base.join("code")).is_some());
+    // A session working in a shallow folder (here `/`) does not hold
+    // everything under it.
+    let root_session = Fixture::new();
+    root_session.session(Path::new("/"), ENDED);
+    let ps = Ps(Some(vec![format!("1 claude --resume {ENDED}")]));
+    let open = Open::default();
+    let procs = Procs(Some(vec![]));
+    assert_eq!(
+        root_session.reason(&ps, &open, &procs, &none(), &root_session.target),
+        None
+    );
     // A sibling worktree is not.
     let sibling = f.base.join("code/wt-y/target");
     fs::create_dir_all(&sibling).unwrap();
