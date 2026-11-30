@@ -12,7 +12,7 @@ use claude_janitor::clock::{Clock, SystemClock};
 use claude_janitor::command::SystemRunner;
 use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
 use claude_janitor::disk::StatvfsProbe;
-use claude_janitor::guard::{Guard, HOME_ALLOW_ROOTS};
+use claude_janitor::guard::Guard;
 use claude_janitor::in_use::{CargoQueueFiles, InUseCheck, Lsof, PsTable, SysProcesses};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::notify::{notify_run, Osascript};
@@ -21,7 +21,9 @@ use claude_janitor::report::{format_report, format_unreachable};
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::SessionScratch;
-use claude_janitor::unreachable::{notice_after_run, NoticeCtx, NoticeStore, PduScan};
+use claude_janitor::unreachable::{
+    bucket_roots, notice_after_run, NoticeCtx, NoticeStore, PduScan,
+};
 
 #[derive(Parser)]
 #[command(
@@ -155,10 +157,8 @@ fn real_main() -> Result<ExitCode> {
             let config_path = cli.config.unwrap_or(paths.config.clone());
             let config = Config::load(&config_path, &paths.home)?;
             let builtin = Guard::builtin(&paths.home, &paths.scratch_base, uid);
-            // Bucket roots: every built-in allow root, as configured and as
-            // spelled under this HOME, so the can't-free scan skips them.
-            let mut bucket_roots: Vec<PathBuf> = builtin.allow_roots().to_vec();
-            bucket_roots.extend(HOME_ALLOW_ROOTS.iter().map(|r| paths.home.join(r)));
+            // Bucket roots, so the can't-free scan skips them (~/code is not one).
+            let bucket_roots = bucket_roots(builtin.allow_roots(), &paths.home);
             let guard = builtin.narrowed(config.allow_roots.as_deref(), &config.extra_deny);
             let sessions_root = paths.scratch_base.join(format!("claude-{uid}"));
             let cargo_queue = CargoQueueFiles {
