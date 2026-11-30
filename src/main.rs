@@ -10,9 +10,11 @@ use clap::{Parser, Subcommand};
 use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::{Clock, SystemClock};
 use claude_janitor::command::SystemRunner;
-use claude_janitor::config::{Config, GB, MODEL_CACHES, PACKAGE_CACHES, SESSION_SCRATCH};
+use claude_janitor::config::{
+    Config, GB, MODEL_CACHES, PACKAGE_CACHES, SESSION_SCRATCH, WORKTREE_TARGETS,
+};
 use claude_janitor::disk::StatvfsProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{Guard, TARGET_ROOT};
 use claude_janitor::in_use::{CargoQueueFiles, InUseCheck, Lsof, PsTable, SysProcesses};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::model_caches::{ModelCaches, MountFlags};
@@ -25,6 +27,7 @@ use claude_janitor::session_scratch::SessionScratch;
 use claude_janitor::unreachable::{
     bucket_roots, notice_after_run, NoticeCtx, NoticeStore, PduScan,
 };
+use claude_janitor::worktree_targets::{GhPrLookup, WorktreeTargets};
 
 #[derive(Parser)]
 #[command(
@@ -189,6 +192,13 @@ fn real_main() -> Result<ExitCode> {
                 } else if name == SESSION_SCRATCH {
                     buckets.push(Box::new(SessionScratch {
                         root: sessions_root.clone(),
+                    }));
+                } else if name == WORKTREE_TARGETS {
+                    buckets.push(Box::new(WorktreeTargets {
+                        code_root: paths.home.join(TARGET_ROOT),
+                        prs: Box::new(GhPrLookup {
+                            runner: SystemRunner,
+                        }),
                     }));
                 } else if name == MODEL_CACHES {
                     buckets.push(Box::new(ModelCaches {

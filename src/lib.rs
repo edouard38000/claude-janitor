@@ -22,3 +22,4 @@ pub mod runlog;
 pub mod runner;
 pub mod session_scratch;
 pub mod unreachable;
+pub mod worktree_targets;

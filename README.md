@@ -6,7 +6,7 @@ Personal tool: an always-on, capped background job that frees disk space taken b
 
 ```bash
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
-claude-janitor run --dry-run    # log what a Run would do, delete nothing
+claude-janitor run --dry-run    # log and list what a Run would do (size, reason), delete nothing
 claude-janitor run              # one Run (also the default with no subcommand)
 claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list
 claude-janitor report -n 50     # the last 50
@@ -56,6 +56,19 @@ A session folder is deleted only if it is Idle by the In-use check (below) and n
 
 If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and both checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
 
+### Worktree targets Bucket
+
+Cargo `target/` dirs under `~/code`, in git worktrees and plain checkouts alike. A candidate is a `target/` dir next to a `Cargo.toml`, found by walking `~/code` at most 4 levels deep (so `~/code/<repo>/.claude/worktrees/<name>` is covered), never following symlinks and never entering `.git`, `target` or `node_modules`. A `target/` the Guard would refuse (not ignored by git, tracked, holding a `.git`) is not a candidate.
+
+A candidate is deleted when it is Idle by the In-use check (below) and either:
+
+- nothing has built there for `target_max_age_days` (default 2); the last build is the newest mtime inside `target/`, the dir itself included. Reason: `no build for <n> d`;
+- or the branch checked out there (read from the checkout's git `HEAD`) has a merged or closed pull request. Reason: `pr merged` / `pr closed`. The state comes from `gh pr list -R <owner/repo> --head <branch> --state all --json state,isCrossRepository` against the checkout's github.com `origin`; PRs from forks are ignored (`--head` matches the branch name only), any open PR for the branch makes it open, and a failed lookup, a detached HEAD, a non-GitHub remote or no PR counts as open. The age rule is checked first, so `gh` is asked only about `target/` dirs built in the last `target_max_age_days`.
+
+Eligible dirs go oldest build first. Right before each deletion the eligibility and the In-use check run again, with a fresh process listing; the deletion goes through the Guard. Only `target/` is deleted: the janitor never removes a worktree, a branch or anything else in a checkout. If the process listing fails, nothing is deleted from this Bucket that Run.
+
+`run --dry-run` lists the `target/` dirs a Run would delete (eligible and Idle), each with size and reason; kept ones are not listed. Like any dry run it plans only below the Floor and stops listing once the projected free space reaches the Floor or the Per-run cap.
+
 ### Model caches Bucket
 
 Hugging Face hub revisions (`~/.cache/huggingface/hub`) and torch hub checkpoints (`~/.cache/torch/hub/checkpoints`) not read for `model_max_age_days` (default 30). Appended last in the default Bucket order.
@@ -100,9 +113,10 @@ These lists are compiled in. The config can only narrow them.
 ```toml
 floor_gb = 60                    # do nothing while at least this much is free
 per_run_cap_gb = 20              # stop once a Run has freed this much
-buckets = ["package-caches", "session-scratch", "model-caches"]   # enabled, in order
+buckets = ["session-scratch", "package-caches", "worktree-targets", "model-caches"]   # enabled, in order
 command_timeout_secs = 900       # per uv/npm command; on timeout it is killed and logged as failed
 pip_max_age_days = 30            # pip cache files older than this are deleted
+target_max_age_days = 2          # an open-PR target/ with no build for this many days is deleted
 uv_alert_after_runs = 3          # notify once after this many Runs in a row skipped uv prune
 model_max_age_days = 30          # Hugging Face revisions and torch checkpoints not read for this long are deleted
 
