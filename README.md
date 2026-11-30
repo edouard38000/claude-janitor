@@ -42,7 +42,7 @@ The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a no
 
 In this order:
 
-- `uv cache prune`: never `--force`, never `uv cache clean`. If uv says the cache is in use by another uv process, the command is stopped and the action logged as `skipped`.
+- `uv cache prune`: never `uv cache clean`, and `--force` only in one case. If uv says the cache is in use, the command is stopped and the janitor looks up the lock holders (`lsof -t ~/.cache/uv/.lock`, then `ps`). If every holder was started by `uvx` (itself or a parent is `uvx` / `uv tool run`, and it is not a uv process of its own) and has been up more than 10 minutes, it runs `uv cache prune --force`. Otherwise (a real `uv` install or sync, any other process, a young `uvx`, or a failed lookup) the action is logged as `skipped` with the holders. After `uv_alert_after_runs` Runs in a row skipped this way, one notification names the holders; a successful prune resets the count (kept in `~/Library/Logs/claude-janitor/uv-skips.json`). A forced prune that fails also counts. If no live holder is found, the plain prune is retried once. The lock path is fixed at uv's default cache, so with `UV_CACHE_DIR` set elsewhere no holder is found and the prune is never forced. A uv install that takes the lock in the seconds between the lookup and the forced prune is not detected.
 - `npm cache verify`: garbage-collects unreferenced content.
 - pip cache files (`~/Library/Caches/pip`) older than `pip_max_age_days`, oldest first, each deleted through the Guard.
 
@@ -83,6 +83,7 @@ per_run_cap_gb = 20              # stop once a Run has freed this much
 buckets = ["package-caches", "session-scratch"]   # enabled, in order
 command_timeout_secs = 900       # per uv/npm command; on timeout it is killed and logged as failed
 pip_max_age_days = 30            # pip cache files older than this are deleted
+uv_alert_after_runs = 3          # notify once after this many Runs in a row skipped uv prune
 
 # Optional: narrow the compiled-in allowlist (intersection only; roots outside
 # the built-in ones are ignored, and an empty list makes nothing deletable).
