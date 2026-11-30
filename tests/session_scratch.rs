@@ -169,7 +169,7 @@ impl World {
             cargo_queue: &NoWorkers,
             sessions_root: self.root.clone(),
         };
-        Runner {
+        let runner = Runner {
             config: &self.config,
             probe: &Probe,
             clock: &FixedClock(self.now),
@@ -179,9 +179,8 @@ impl World {
             buckets: vec![Box::new(bucket)],
             log: &self.log,
             lock_path: self.lock.clone(),
-        }
-        .run(dry_run)
-        .unwrap()
+        };
+        runner.run(dry_run).unwrap()
     }
 }
 
