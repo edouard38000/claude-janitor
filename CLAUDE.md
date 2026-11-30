@@ -1,6 +1,6 @@
 # claude-janitor
 
-Personal tool (Edouard, 2026-11-25): no automated PR review loop. Rust first.
+Public since 2026-11-30 and in the review loop (`review.yml@v7`, GitHub-hosted runners). Rust first.
 
 ## Agent skills
 
