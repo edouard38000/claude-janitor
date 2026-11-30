@@ -145,6 +145,7 @@ impl Runner<'_> {
                         free_delta: None,
                         outcome: "failed".into(),
                         detail: Some(format!("{e:#}")),
+                        reason: None,
                     });
                     continue;
                 }
@@ -177,6 +178,7 @@ impl Runner<'_> {
                     free_delta: None,
                     outcome: String::new(),
                     detail: None,
+                    reason: action.reason.clone(),
                 };
 
                 if dry_run {

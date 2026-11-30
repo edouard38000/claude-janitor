@@ -28,11 +28,11 @@ A Run:
 1. takes a non-blocking lock (`~/Library/Logs/claude-janitor/run.lock`); if another Run holds it, logs a `skipped: overlapping` Run and exits 0;
 2. measures free space on the home volume (statvfs, space available to the user; purgeable space is not counted);
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap;
-4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes and outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`).
+4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes, outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`) and, when the Bucket gives one, the reason it was eligible.
 
 ### Unreachable Floor notice
 
-When a real Run ends below the Floor with nothing left it is allowed to clean (stop reason `nothing left to clean`), the janitor looks for where the space is instead. It scans the home volume once (parallel-disk-usage as a library; symlinks never followed, other volumes never entered) skipping every Bucket root (`~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`), and lists the 10 largest folders, largest first, at most 4 levels below the home dir. A folder is replaced by its subfolders when those that still make the top 10 hold more than half of it, so `~/Library` shows up as `~/Library/Application Support/Claude/vm_bundles`, the Telegram group container and so on, while a folder of many small parts or of loose files stays whole. Sizes are allocated blocks.
+When a real Run ends below the Floor with nothing left it is allowed to clean (stop reason `nothing left to clean`), the janitor looks for where the space is instead. It scans the home volume once (parallel-disk-usage as a library; symlinks never followed, other volumes never entered) skipping every Bucket root (`~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`, `~/.cache/huggingface`, `~/.cache/torch`), and lists the 10 largest folders, largest first, at most 4 levels below the home dir. A folder is replaced by its subfolders when those that still make the top 10 hold more than half of it, so `~/Library` shows up as `~/Library/Application Support/Claude/vm_bundles`, the Telegram group container and so on, while a folder of many small parts or of loose files stays whole. Sizes are allocated blocks.
 
 The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a notification names the 3 largest. This happens at most once per local date: later Runs that day neither scan nor notify. `claude-janitor report` prints the stored list after the Runs (not with `--json`). The listed folders, Claude's `vm_bundles` and app caches included, are never deleted: they are for Edouard to move or clean by hand. A failing scan or notification is recorded in the list and never fails the Run. Folders the scan can't read (macOS privacy protection hides some, such as `~/Library/Mail`, from a LaunchAgent without Full Disk Access) count as empty, and `report` says how many there were. The roots of all compiled-in Buckets are skipped even when a Bucket is turned off in the config, so a disabled Bucket's cache won't show up in the list.
 
@@ -56,6 +56,17 @@ A session folder is deleted only if it is Idle by the In-use check (below) and n
 
 If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and both checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
 
+### Model caches Bucket
+
+Hugging Face hub revisions (`~/.cache/huggingface/hub`) and torch hub checkpoints (`~/.cache/torch/hub/checkpoints`) not read for `model_max_age_days` (default 30). Appended last in the default Bucket order.
+
+- **Hugging Face**: each `models--*`, `datasets--*` and `spaces--*` repo folder keeps `snapshots/<rev>/`, whose files are symlinks into the repo's `blobs/`. A revision's last read is the newest date of its snapshot folder and of every file it resolves to. The rule is huggingface_hub's own, ported: a revision goes with only the blobs no other revision of the repo still references, counted again right before each deletion, plus the `refs/` naming it, its `trees/<rev>.json` and `.no_exist/<rev>`. A repo's last revision takes the whole repo folder with it. Other folders in the hub (`.locks`, a top-level `blobs/`) are never touched, and a blob that is itself a symlink out of the repo is removed as a link only.
+- **torch**: each regular file in `hub/checkpoints/` is one checkpoint, deleted on its own. The cloned hub repos next to it (`hub/<owner>_<repo>_<branch>`) are not part of this Bucket.
+
+Last read is the access time when the volume keeps it (the newest of atime and mtime), otherwise the modification time (a volume mounted `noatime`); each action's reason in the Run log says which, e.g. `not read for 41 d (atime)`. If the volume can't be asked, access times are used, the later and so safer date. Folders count by mtime only, since listing one moves its atime, and the janitor never reads a model file, so its own scan doesn't make a model look read.
+
+A revision is kept while any part of it is in use by the In-use check: its snapshot folder and every file it resolves to, so a model file open in a process (even a blob it shares with a kept revision) keeps the revision. The check runs at plan time and again, with a fresh scan, right before each deletion; if the process listing fails, nothing is deleted from this Bucket that Run. Candidates go least recently read first, each deleted through the Guard. `run --dry-run` prints each revision and checkpoint it would delete with its size and reason.
+
 ### The In-use check
 
 One check, shared by every Bucket, decides whether a path is **Idle**. A path is Idle only if all of these hold:
@@ -63,7 +74,7 @@ One check, shared by every Bucket, decides whether a path is **Idle**. A path is
 1. no live Claude session holds it or works in it. A session is live when its uuid appears in a running process's full command line (`ps -axww -o pid=,command=`): a live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts. The path is in use if it is, holds or sits inside that session's scratch folder, or if it holds or sits inside the folder the session works in (read from the folder's project slug, matching conservatively);
 2. no process's working directory is inside it (sysinfo);
 3. no cargo-queue slot holder or waiter builds in it or in a folder holding it. Holders are read from `~/.cache/cargo-queue/slot-<n>.lock.who` (`pid <pid> since <date> in <cwd>: cargo <args>`), counted only while that pid runs; waiters are the `perl …/cargo <args>` processes still running the queue script, with their working directory. A build's folders are its working directory plus any `--manifest-path` folder, `--target-dir` and `-C`;
-4. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use").
+4. no process has a file open under it (`lsof -nP +D <dir>`, or `lsof -nP -- <file>` for a single file; any lsof error or warning counts as "in use").
 
 If any probe fails (the process listing, the cwd listing, an unreadable cargo-queue file, the session folders), the path counts as in use. Buckets run the check when they plan and again right before each deletion.
 
@@ -89,10 +100,11 @@ These lists are compiled in. The config can only narrow them.
 ```toml
 floor_gb = 60                    # do nothing while at least this much is free
 per_run_cap_gb = 20              # stop once a Run has freed this much
-buckets = ["package-caches", "session-scratch"]   # enabled, in order
+buckets = ["package-caches", "session-scratch", "model-caches"]   # enabled, in order
 command_timeout_secs = 900       # per uv/npm command; on timeout it is killed and logged as failed
 pip_max_age_days = 30            # pip cache files older than this are deleted
 uv_alert_after_runs = 3          # notify once after this many Runs in a row skipped uv prune
+model_max_age_days = 30          # Hugging Face revisions and torch checkpoints not read for this long are deleted
 
 # Optional: narrow the compiled-in allowlist (intersection only; roots outside
 # the built-in ones are ignored, and an empty list makes nothing deletable).

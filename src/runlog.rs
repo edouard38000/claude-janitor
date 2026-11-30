@@ -54,6 +54,9 @@ pub struct ActionRecord {
     pub outcome: String,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub detail: Option<String>,
+    /// Why the Bucket found it eligible, when it says.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub reason: Option<String>,
 }
 
 pub struct RunLog {

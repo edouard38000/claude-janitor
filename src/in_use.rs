@@ -99,16 +99,23 @@ impl ProcessTable for PsTable {
     }
 }
 
-/// `lsof -nP +D <dir>` (macOS `/usr/sbin/lsof`). lsof exits 1 with no output
-/// when nothing is open; anything else (output, a warning on stderr, another
-/// exit code, a timeout, lsof missing) counts as "in use".
+/// `lsof -nP +D <dir>` (macOS `/usr/sbin/lsof`), or `lsof -nP -- <file>` for
+/// a path that is not a folder (`+D` warns on a file). lsof exits 1 with no
+/// output when nothing is open; anything else (output, a warning on stderr,
+/// another exit code, a timeout, lsof missing) counts as "in use".
 pub struct Lsof;
 
 impl OpenFiles for Lsof {
     fn in_use(&self, dir: &Path) -> bool {
+        let path = dir.to_string_lossy().into_owned();
+        let args = if fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir()) {
+            vec!["-nP".into(), "+D".into(), path]
+        } else {
+            vec!["-nP".into(), "--".into(), path]
+        };
         let out = SystemRunner.run(&CommandSpec {
             program: "/usr/sbin/lsof".into(),
-            args: vec!["-nP".into(), "+D".into(), dir.to_string_lossy().into()],
+            args,
             timeout: Duration::from_secs(120),
             abort_on_stderr: vec![],
         });

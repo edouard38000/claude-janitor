@@ -138,6 +138,7 @@ impl Bucket for SessionScratch {
                 bucket: SESSION_SCRATCH.into(),
                 estimate: ctx.guard.size_on_disk(&c.path).ok(),
                 kind: ActionKind::Path(c.path),
+                reason: None,
             })
             .collect())
     }

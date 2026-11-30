@@ -10,11 +10,12 @@ use clap::{Parser, Subcommand};
 use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::{Clock, SystemClock};
 use claude_janitor::command::SystemRunner;
-use claude_janitor::config::{Config, GB, PACKAGE_CACHES, SESSION_SCRATCH};
+use claude_janitor::config::{Config, GB, MODEL_CACHES, PACKAGE_CACHES, SESSION_SCRATCH};
 use claude_janitor::disk::StatvfsProbe;
 use claude_janitor::guard::Guard;
 use claude_janitor::in_use::{CargoQueueFiles, InUseCheck, Lsof, PsTable, SysProcesses};
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
+use claude_janitor::model_caches::{ModelCaches, MountFlags};
 use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::{PackageCaches, UvFallback};
 use claude_janitor::report::{format_report, format_unreachable};
@@ -73,6 +74,8 @@ struct Paths {
     uv_state: PathBuf,
     scratch_base: PathBuf,
     cargo_queue: PathBuf,
+    hf_hub: PathBuf,
+    torch_checkpoints: PathBuf,
 }
 
 impl Paths {
@@ -89,6 +92,8 @@ impl Paths {
             uv_state: logs.join("uv-skips.json"),
             scratch_base: PathBuf::from("/private/tmp"),
             cargo_queue: home.join(".cache/cargo-queue"),
+            hf_hub: home.join(".cache/huggingface/hub"),
+            torch_checkpoints: home.join(".cache/torch/hub/checkpoints"),
         }
     }
 }
@@ -185,6 +190,12 @@ fn real_main() -> Result<ExitCode> {
                     buckets.push(Box::new(SessionScratch {
                         root: sessions_root.clone(),
                     }));
+                } else if name == MODEL_CACHES {
+                    buckets.push(Box::new(ModelCaches {
+                        hf_hub: paths.hf_hub.clone(),
+                        torch_checkpoints: paths.torch_checkpoints.clone(),
+                        atime: Box::new(MountFlags),
+                    }));
                 }
             }
             let probe = StatvfsProbe {
@@ -203,6 +214,34 @@ fn real_main() -> Result<ExitCode> {
             };
             let rec = runner.run(dry_run)?;
             let gb = |b: Option<u64>| b.map_or("?".into(), |b| format!("{:.1} GB", b as f64 / GB));
+            if dry_run {
+                // What a real Run would delete, with size and reason.
+                for a in &rec.actions {
+                    let what = a
+                        .path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .or_else(|| a.command.clone())
+                        .unwrap_or_default();
+                    let why = [a.reason.as_deref(), a.detail.as_deref()]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    println!(
+                        "  {:<8} {} {:>8}  {}{}",
+                        a.outcome,
+                        a.bucket,
+                        gb(Some(a.bytes)),
+                        what,
+                        if why.is_empty() {
+                            String::new()
+                        } else {
+                            format!("  ({why})")
+                        }
+                    );
+                }
+            }
             println!(
                 "{}{}: {} ({} actions), free {} -> {}, {} {:.1} GB",
                 if dry_run { "dry run " } else { "" },

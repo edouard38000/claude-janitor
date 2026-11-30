@@ -131,6 +131,7 @@ impl PackageCaches {
                 abort_on_stderr: abort.iter().map(|a| a.to_string()).collect(),
             }),
             estimate: None,
+            reason: None,
         }
     }
 
@@ -454,6 +455,7 @@ impl Bucket for PackageCaches {
                     bucket: PACKAGE_CACHES.into(),
                     kind: ActionKind::Path(path),
                     estimate: Some(size),
+                    reason: None,
                 }),
         );
         Ok(actions)
