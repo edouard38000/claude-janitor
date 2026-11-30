@@ -15,7 +15,7 @@ use claude_janitor::disk::StatvfsProbe;
 use claude_janitor::guard::Guard;
 use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::notify::{notify_run, Osascript};
-use claude_janitor::package_caches::PackageCaches;
+use claude_janitor::package_caches::{PackageCaches, UvFallback};
 use claude_janitor::report::format_report;
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
@@ -64,6 +64,8 @@ struct Paths {
     log: PathBuf,
     lock: PathBuf,
     pip_dir: PathBuf,
+    uv_lock: PathBuf,
+    uv_state: PathBuf,
     scratch_base: PathBuf,
 }
 
@@ -76,6 +78,8 @@ impl Paths {
             log: logs.join("runs.jsonl"),
             lock: logs.join("run.lock"),
             pip_dir: home.join("Library/Caches/pip"),
+            uv_lock: home.join(".cache/uv/.lock"),
+            uv_state: logs.join("uv-skips.json"),
             scratch_base: PathBuf::from("/private/tmp"),
         }
     }
@@ -142,7 +146,13 @@ fn real_main() -> Result<ExitCode> {
             let mut buckets: Vec<Box<dyn Bucket>> = Vec::new();
             for name in &config.buckets {
                 if name == PACKAGE_CACHES {
-                    buckets.push(Box::new(PackageCaches::new(&paths.pip_dir)));
+                    buckets.push(Box::new(
+                        PackageCaches::new(&paths.pip_dir).with_uv_fallback(UvFallback {
+                            lock: paths.uv_lock.clone(),
+                            state: paths.uv_state.clone(),
+                            notifier: Box::new(Osascript),
+                        }),
+                    ));
                 } else if name == SESSION_SCRATCH {
                     buckets.push(Box::new(SessionScratch {
                         root: paths.scratch_base.join(format!("claude-{uid}")),
