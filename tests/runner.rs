@@ -10,6 +10,8 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
+mod common;
+
 use claude_janitor::bucket::{Action, Bucket, Ctx, Freed};
 use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
@@ -182,12 +184,14 @@ impl World {
             behaviour: self.behaviour.clone(),
             calls: RefCell::new(Vec::new()),
         };
+        let in_use = common::quiet_in_use(self.home.join("no-sessions"));
         let runner = Runner {
             config: &self.config,
             probe: &probe,
             clock: &FakeClock,
             guard: &self.guard,
             commands: &commands,
+            in_use: &in_use,
             buckets,
             log: &self.log,
             lock_path: self.lock.clone(),

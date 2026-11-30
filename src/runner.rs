@@ -21,6 +21,7 @@ use crate::command::CommandRunner;
 use crate::config::Config;
 use crate::disk::DiskProbe;
 use crate::guard::Guard;
+use crate::in_use::InUseCheck;
 use crate::lock::RunLock;
 use crate::runlog::{
     ActionRecord, RunLog, RunRecord, STATUS_COMPLETED, STATUS_FAILED, STATUS_OVERLAPPING,
@@ -38,9 +39,21 @@ pub struct Runner<'a> {
     pub clock: &'a dyn Clock,
     pub guard: &'a Guard,
     pub commands: &'a dyn CommandRunner,
+    /// Handed to every Bucket through the Run context.
+    pub in_use: &'a InUseCheck<'a>,
     pub buckets: Vec<Box<dyn Bucket + 'a>>,
     pub log: &'a RunLog,
     pub lock_path: PathBuf,
+}
+
+/// The end-of-Run hook's test: whether `rec` is an Unreachable Floor Run, a
+/// real (not dry) completed Run that ended below the Floor with nothing left
+/// it is allowed to clean. [`crate::unreachable::notice_after_run`] acts on it.
+pub fn floor_unreachable(rec: &RunRecord) -> bool {
+    !rec.dry_run
+        && rec.status == STATUS_COMPLETED
+        && rec.stop_reason == EXHAUSTED
+        && rec.free_after.is_some_and(|f| f < rec.floor)
 }
 
 fn stamp(t: SystemTime) -> String {
@@ -114,6 +127,7 @@ impl Runner<'_> {
             config: self.config,
             guard: self.guard,
             commands: self.commands,
+            in_use: self.in_use,
             now: self.clock.now(),
         };
         let mut stop = None;

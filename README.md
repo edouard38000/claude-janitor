@@ -8,7 +8,7 @@ Personal tool: an always-on, capped background job that frees disk space taken b
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
 claude-janitor run --dry-run    # log what a Run would do, delete nothing
 claude-janitor run              # one Run (also the default with no subcommand)
-claude-janitor report           # the last 10 Runs, one line each
+claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list
 claude-janitor report -n 50     # the last 50
 claude-janitor report --json    # the raw Run log lines (JSON Lines)
 claude-janitor install          # run hourly via launchd (see below)
@@ -30,13 +30,19 @@ A Run:
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap;
 4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes and outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`).
 
+### Unreachable Floor notice
+
+When a real Run ends below the Floor with nothing left it is allowed to clean (stop reason `nothing left to clean`), the janitor looks for where the space is instead. It scans the home volume once (parallel-disk-usage as a library; symlinks never followed, other volumes never entered) skipping every Bucket root (`~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`), and lists the 10 largest folders, largest first, at most 4 levels below the home dir. A folder is replaced by its subfolders when those that still make the top 10 hold more than half of it, so `~/Library` shows up as `~/Library/Application Support/Claude/vm_bundles`, the Telegram group container and so on, while a folder of many small parts or of loose files stays whole. Sizes are allocated blocks.
+
+The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a notification names the 3 largest. This happens at most once per local date: later Runs that day neither scan nor notify. `claude-janitor report` prints the stored list after the Runs (not with `--json`). The listed folders, Claude's `vm_bundles` and app caches included, are never deleted: they are for Edouard to move or clean by hand. A failing scan or notification is recorded in the list and never fails the Run. Folders the scan can't read (macOS privacy protection hides some, such as `~/Library/Mail`, from a LaunchAgent without Full Disk Access) count as empty, and `report` says how many there were. The roots of all compiled-in Buckets are skipped even when a Bucket is turned off in the config, so a disabled Bucket's cache won't show up in the list.
+
 `run` exits 0 unless the config is invalid, the Run log can't be written or the disk probe fails.
 
 ### Package caches Bucket
 
 In this order:
 
-- `uv cache prune`: never `--force`, never `uv cache clean`. If uv says the cache is in use by another uv process, the command is stopped and the action logged as `skipped`.
+- `uv cache prune`: never `uv cache clean`, and `--force` only in one case. If uv says the cache is in use, the command is stopped and the janitor looks up the lock holders (`lsof -t ~/.cache/uv/.lock`, then `ps`). If every holder was started by `uvx` (itself or a parent is `uvx` / `uv tool run`, and it is not a uv process of its own) and has been up more than 10 minutes, it runs `uv cache prune --force`. Otherwise (a real `uv` install or sync, any other process, a young `uvx`, or a failed lookup) the action is logged as `skipped` with the holders. After `uv_alert_after_runs` Runs in a row skipped this way, one notification names the holders; a successful prune resets the count (kept in `~/Library/Logs/claude-janitor/uv-skips.json`). A forced prune that fails also counts. If no live holder is found, the plain prune is retried once. The lock path is fixed at uv's default cache, so with `UV_CACHE_DIR` set elsewhere no holder is found and the prune is never forced. A uv install that takes the lock in the seconds between the lookup and the forced prune is not detected.
 - `npm cache verify`: garbage-collects unreferenced content.
 - pip cache files (`~/Library/Caches/pip`) older than `pip_max_age_days`, oldest first, each deleted through the Guard.
 
@@ -46,13 +52,20 @@ A command counts as one unit: it is measured by the change in free space whateve
 
 Claude Code keeps one scratch folder per session at `/private/tmp/claude-<uid>/<project-slug>/<session-uuid>/` (the slug is the session's cwd with `/` turned into `-`). Only `<project-slug>/<uuid>` directories whose name is a uuid are candidates; the scratch root, the project-slug dirs and anything else are never deleted, and symlinked slugs or session entries are skipped.
 
-The liveness rule: a session folder is deleted only if all three hold:
+A session folder is deleted only if it is Idle by the In-use check (below) and nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
 
-1. its uuid appears in no running process's full command line (`ps -axww -o pid=,command=`). A live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts;
-2. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use");
-3. nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
+If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and both checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
 
-If the process listing fails, nothing is deleted from this Bucket that Run. Idle folders go oldest first, and the three checks run again, with a fresh process listing, right before each deletion, which goes through the Guard.
+### The In-use check
+
+One check, shared by every Bucket, decides whether a path is **Idle**. A path is Idle only if all of these hold:
+
+1. no live Claude session holds it or works in it. A session is live when its uuid appears in a running process's full command line (`ps -axww -o pid=,command=`): a live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts. The path is in use if it is, holds or sits inside that session's scratch folder, or if it holds or sits inside the folder the session works in (read from the folder's project slug, matching conservatively);
+2. no process's working directory is inside it (sysinfo);
+3. no cargo-queue slot holder or waiter builds in it or in a folder holding it. Holders are read from `~/.cache/cargo-queue/slot-<n>.lock.who` (`pid <pid> since <date> in <cwd>: cargo <args>`), counted only while that pid runs; waiters are the `perl …/cargo <args>` processes still running the queue script, with their working directory. A build's folders are its working directory plus any `--manifest-path` folder, `--target-dir` and `-C`;
+4. no process has a file open under it (`lsof -nP +D <dir>`; any lsof error or warning counts as "in use").
+
+If any probe fails (the process listing, the cwd listing, an unreadable cargo-queue file, the session folders), the path counts as in use. Buckets run the check when they plan and again right before each deletion.
 
 ### The Guard
 
@@ -79,6 +92,7 @@ per_run_cap_gb = 20              # stop once a Run has freed this much
 buckets = ["package-caches", "session-scratch"]   # enabled, in order
 command_timeout_secs = 900       # per uv/npm command; on timeout it is killed and logged as failed
 pip_max_age_days = 30            # pip cache files older than this are deleted
+uv_alert_after_runs = 3          # notify once after this many Runs in a row skipped uv prune
 
 # Optional: narrow the compiled-in allowlist (intersection only; roots outside
 # the built-in ones are ignored, and an empty list makes nothing deletable).
