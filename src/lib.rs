@@ -19,3 +19,4 @@ pub mod report;
 pub mod runlog;
 pub mod runner;
 pub mod session_scratch;
+pub mod unreachable;

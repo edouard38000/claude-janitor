@@ -43,6 +43,16 @@ pub struct Runner<'a> {
     pub lock_path: PathBuf,
 }
 
+/// The end-of-Run hook's test: whether `rec` is an Unreachable Floor Run, a
+/// real (not dry) completed Run that ended below the Floor with nothing left
+/// it is allowed to clean. [`crate::unreachable::notice_after_run`] acts on it.
+pub fn floor_unreachable(rec: &RunRecord) -> bool {
+    !rec.dry_run
+        && rec.status == STATUS_COMPLETED
+        && rec.stop_reason == EXHAUSTED
+        && rec.free_after.is_some_and(|f| f < rec.floor)
+}
+
 fn stamp(t: SystemTime) -> String {
     DateTime::<Local>::from(t).to_rfc3339_opts(SecondsFormat::Secs, false)
 }

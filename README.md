@@ -8,7 +8,7 @@ Personal tool: an always-on, capped background job that frees disk space taken b
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
 claude-janitor run --dry-run    # log what a Run would do, delete nothing
 claude-janitor run              # one Run (also the default with no subcommand)
-claude-janitor report           # the last 10 Runs, one line each
+claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list
 claude-janitor report -n 50     # the last 50
 claude-janitor report --json    # the raw Run log lines (JSON Lines)
 claude-janitor install          # run hourly via launchd (see below)
@@ -29,6 +29,12 @@ A Run:
 2. measures free space on the home volume (statvfs, space available to the user; purgeable space is not counted);
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap;
 4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes and outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`).
+
+### Unreachable Floor notice
+
+When a real Run ends below the Floor with nothing left it is allowed to clean (stop reason `nothing left to clean`), the janitor looks for where the space is instead. It scans the home volume once (parallel-disk-usage as a library; symlinks never followed, other volumes never entered) skipping every Bucket root (`~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`), and lists the 10 largest folders, largest first, at most 4 levels below the home dir. A folder is replaced by its subfolders when those that still make the top 10 hold more than half of it, so `~/Library` shows up as `~/Library/Application Support/Claude/vm_bundles`, the Telegram group container and so on, while a folder of many small parts or of loose files stays whole. Sizes are allocated blocks.
+
+The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a notification names the 3 largest. This happens at most once per local date: later Runs that day neither scan nor notify. `claude-janitor report` prints the stored list after the Runs (not with `--json`). The listed folders, Claude's `vm_bundles` and app caches included, are never deleted: they are for Edouard to move or clean by hand. A failing scan or notification is recorded in the list and never fails the Run. Folders the scan can't read (macOS privacy protection hides some, such as `~/Library/Mail`, from a LaunchAgent without Full Disk Access) count as empty, and `report` says how many there were. The roots of all compiled-in Buckets are skipped even when a Bucket is turned off in the config, so a disabled Bucket's cache won't show up in the list.
 
 `run` exits 0 unless the config is invalid, the Run log can't be written or the disk probe fails.
 
