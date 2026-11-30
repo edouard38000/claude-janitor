@@ -1,8 +1,146 @@
-# claude-janitor
+<a id="readme-top"></a>
 
-Personal tool: an always-on, capped background job that frees disk space taken by regenerable files Claude sessions leave behind on Edouard's Mac. Spec and tickets live in this repo's issues.
+<!-- PROJECT SHIELDS -->
+[![Contributors][contributors-shield]][contributors-url]
+[![Stargazers][stars-shield]][stars-url]
+[![Issues][issues-shield]][issues-url]
+[![License: MIT][license-shield]][license-url]
+[![CI][ci-shield]][ci-url]
 
+
+
+<!-- PROJECT LOGO -->
+<br />
+<div align="center">
+  <h3 align="center">🧹 claude-janitor</h3>
+
+  <p align="center">
+    A capped, always-on background job for macOS that frees disk space taken by the regenerable files Claude Code sessions leave behind.
+    <br />
+    <a href="#usage"><strong>Explore the docs »</strong></a>
+    <br />
+    <br />
+    <a href="https://github.com/edouard38000/claude-janitor/issues/new?labels=bug">Report Bug</a>
+    &middot;
+    <a href="https://github.com/edouard38000/claude-janitor/issues/new?labels=enhancement">Request Feature</a>
+  </p>
+</div>
+
+> [!WARNING]
+> **claude-janitor deletes files.** Every hour, while free space is below the Floor, it removes caches, session scratch folders, Cargo `target/` dirs and model files it judges regenerable and Idle. Every deletion goes through [the Guard](#the-guard), and `claude-janitor run --dry-run` shows what a Run would delete without deleting anything: try it first.
+
+> [!IMPORTANT]
+> **macOS only.** It runs as a launchd LaunchAgent, reads free space on the home volume and sends macOS notifications.
+
+
+
+<!-- TABLE OF CONTENTS -->
+<details>
+  <summary>Table of Contents</summary>
+  <ol>
+    <li>
+      <a href="#about-the-project">About The Project</a>
+      <ul>
+        <li><a href="#built-with">Built With</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#getting-started">Getting Started</a>
+      <ul>
+        <li><a href="#prerequisites">Prerequisites</a></li>
+        <li><a href="#installation">Installation</a></li>
+      </ul>
+    </li>
+    <li>
+      <a href="#usage">Usage</a>
+      <ul>
+        <li><a href="#commands">Commands</a></li>
+        <li><a href="#running-hourly-install--uninstall">Running hourly: install / uninstall</a></li>
+        <li><a href="#what-a-run-does">What a Run does</a></li>
+        <li><a href="#unreachable-floor-notice">Unreachable Floor notice</a></li>
+        <li><a href="#package-caches-bucket">Package caches Bucket</a></li>
+        <li><a href="#session-scratch-bucket">Session scratch Bucket</a></li>
+        <li><a href="#worktree-targets-bucket">Worktree targets Bucket</a></li>
+        <li><a href="#model-caches-bucket">Model caches Bucket</a></li>
+        <li><a href="#the-in-use-check">The In-use check</a></li>
+        <li><a href="#the-guard">The Guard</a></li>
+        <li><a href="#config">Config</a></li>
+      </ul>
+    </li>
+    <li><a href="#roadmap">Roadmap</a></li>
+    <li>
+      <a href="#contributing">Contributing</a>
+      <ul>
+        <li><a href="#top-contributors">Top contributors</a></li>
+      </ul>
+    </li>
+    <li><a href="#license">License</a></li>
+    <li><a href="#contact">Contact</a></li>
+    <li><a href="#acknowledgments">Acknowledgments</a></li>
+  </ol>
+</details>
+
+
+
+<!-- ABOUT THE PROJECT -->
+## About The Project
+
+Claude Code sessions leave a lot behind on a Mac: package caches (uv, npm, pip), per-session scratch folders under `/private/tmp`, Cargo `target/` dirs in every worktree, and Hugging Face and torch model downloads. All of it can be regenerated, and it fills the disk fast when several sessions build in parallel.
+
+claude-janitor is for Mac users who run Claude Code sessions. It runs every hour in the background and does nothing while free space is at or above the Floor (60 GB by default). Below it, it works through its Buckets in order and stops once free space is back at the Floor or the Run has freed the Per-run cap (20 GB by default). It never deletes anything a live session, a running process or a queued build is using ([the In-use check](#the-in-use-check)), and every deletion goes through [the Guard](#the-guard), a compiled-in allowlist and denylist that the config can only narrow. When nothing it is allowed to clean is left and the disk is still below the Floor, it tells you where the space is instead ([Unreachable Floor notice](#unreachable-floor-notice)).
+
+The words it uses (Run, Floor, Per-run cap, Bucket, Idle, Guard) are defined in [`GLOSSARY.md`](GLOSSARY.md); design decisions are in [`docs/adr/`](docs/adr/).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+### Built With
+
+* [![Rust][Rust-badge]][Rust-url] The CLI.
+* [![clap][clap-badge]][clap-url] The command line.
+* [rustix](https://github.com/bytecodealliance/rustix) Free-space probe (statvfs) and `O_NOFOLLOW` directory file descriptors for safe removal.
+* [parallel-disk-usage](https://github.com/KSXGitHub/parallel-disk-usage) The home-volume scan behind the Unreachable Floor notice, used as a library.
+* [launchd](https://developer.apple.com/library/archive/documentation/MacOSX/Conceptual/BPSystemStartup/Chapters/CreatingLaunchdJobs.html) Runs it hourly as a LaunchAgent.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- GETTING STARTED -->
+## Getting Started
+
+### Prerequisites
+
+* macOS
+* A Rust toolchain with `cargo` ([rustup.rs](https://rustup.rs))
+
+### Installation
+
+1. Clone the repo
+   ```sh
+   git clone https://github.com/edouard38000/claude-janitor.git
+   cd claude-janitor
+   ```
+2. Install the binary (to `~/.cargo/bin/claude-janitor`)
+   ```sh
+   cargo install --path .
+   ```
+3. See what a Run would delete, without deleting anything
+   ```sh
+   ~/.cargo/bin/claude-janitor run --dry-run
+   ```
+4. Run it hourly, from the installed copy (see [Running hourly](#running-hourly-install--uninstall))
+   ```sh
+   ~/.cargo/bin/claude-janitor install
+   ```
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- USAGE EXAMPLES -->
 ## Usage
+
+### Commands
 
 ```bash
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
@@ -15,6 +153,8 @@ claude-janitor install          # run hourly via launchd (see below)
 claude-janitor uninstall        # stop and remove the LaunchAgent
 ```
 
+`run` reads its config from `~/.config/claude-janitor/config.toml`, or from `--config <path>` (see [Config](#config)).
+
 ### Running hourly: install / uninstall
 
 `claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). Re-run `install` if that binary moves. launchd's PATH is minimal, so the plist sets `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `HOME`.
@@ -23,6 +163,8 @@ claude-janitor uninstall        # stop and remove the LaunchAgent
 
 When a real (not dry) Run frees more than 0.5 GB, a macOS notification says "🧹 freed X GB (now Y GB free)". A failing notification never fails the Run.
 
+### What a Run does
+
 A Run:
 
 1. takes a non-blocking lock (`~/Library/Logs/claude-janitor/run.lock`); if another Run holds it, logs a `skipped: overlapping` Run and exits 0;
@@ -30,13 +172,13 @@ A Run:
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap;
 4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes, outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`) and, when the Bucket gives one, the reason it was eligible.
 
+`run` exits 0 unless the config is invalid, the Run log can't be written or the disk probe fails.
+
 ### Unreachable Floor notice
 
 When a real Run ends below the Floor with nothing left it is allowed to clean (stop reason `nothing left to clean`), the janitor looks for where the space is instead. It scans the home volume once (parallel-disk-usage as a library; symlinks never followed, other volumes never entered) skipping every Bucket root (`~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`, `~/.cache/huggingface`, `~/.cache/torch`), and lists the 10 largest folders, largest first, at most 4 levels below the home dir. A folder is replaced by its subfolders when those that still make the top 10 hold more than half of it, so `~/Library` shows up as `~/Library/Application Support/Claude/vm_bundles`, the Telegram group container and so on, while a folder of many small parts or of loose files stays whole. Sizes are allocated blocks.
 
-The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a notification names the 3 largest. This happens at most once per local date: later Runs that day neither scan nor notify. `claude-janitor report` prints the stored list after the Runs (not with `--json`). The listed folders, Claude's `vm_bundles` and app caches included, are never deleted: they are for Edouard to move or clean by hand. A failing scan or notification is recorded in the list and never fails the Run. Folders the scan can't read (macOS privacy protection hides some, such as `~/Library/Mail`, from a LaunchAgent without Full Disk Access) count as empty, and `report` says how many there were. The roots of all compiled-in Buckets are skipped even when a Bucket is turned off in the config, so a disabled Bucket's cache won't show up in the list.
-
-`run` exits 0 unless the config is invalid, the Run log can't be written or the disk probe fails.
+The list is stored in `~/Library/Logs/claude-janitor/unreachable.json`, and a notification names the 3 largest. This happens at most once per local date: later Runs that day neither scan nor notify. `claude-janitor report` prints the stored list after the Runs (not with `--json`). The listed folders, Claude's `vm_bundles` and app caches included, are never deleted: they are for you to move or clean by hand. A failing scan or notification is recorded in the list and never fails the Run. Folders the scan can't read (macOS privacy protection hides some, such as `~/Library/Mail`, from a LaunchAgent without Full Disk Access) count as empty, and `report` says how many there were. The roots of all compiled-in Buckets are skipped even when a Bucket is turned off in the config, so a disabled Bucket's cache won't show up in the list.
 
 ### Package caches Bucket
 
@@ -111,7 +253,7 @@ A root that is, or resolves through a symlink to, `/`, the home dir or an ancest
 
 These lists are compiled in. The config can only narrow them.
 
-## Config
+### Config
 
 `~/.config/claude-janitor/config.toml` (or `--config <path>`). A missing file means the defaults below. Unknown keys are an error.
 
@@ -138,3 +280,96 @@ npm = "npm"
 ```
 
 GB means 10^9 bytes, as Finder counts.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- ROADMAP -->
+## Roadmap
+
+- [x] Core runner: Floor, Per-run cap, Run log, `report`, and the Package caches Bucket
+- [x] Hourly LaunchAgent (`install` / `uninstall`) and the freed-space notification
+- [x] Session scratch, Worktree targets and Model caches Buckets, the shared In-use check and the Unreachable Floor notice ([#7][issue-7])
+- [ ] CI and the review loop ([#25][issue-25])
+- [ ] Claude Code setup: guarded `guard.rs`, `CLAUDE.md`, CI ([#6][issue-6])
+
+See the [open issues][issues-url] for everything proposed (and known issues).
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- CONTRIBUTING -->
+## Contributing
+
+Contributions are welcome. Start with [`GLOSSARY.md`](GLOSSARY.md) for the words the code and docs use, and [`docs/adr/`](docs/adr/) for the decisions behind them. Changes to [`src/guard.rs`](src/guard.rs), the only code that deletes anything, get the closest review.
+
+1. Find or open an issue for the change
+2. Fork the project and create a branch for that one issue (`git checkout -b 123-short-name`)
+3. Check it with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
+4. Commit your changes and push the branch (`git push origin 123-short-name`)
+5. Open a pull request with `Closes #123` in the description
+
+### Top contributors
+
+<a href="https://github.com/edouard38000/claude-janitor/graphs/contributors">
+  <img src="https://contrib.rocks/image?repo=edouard38000/claude-janitor" alt="contrib.rocks image" />
+</a>
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- LICENSE -->
+## License
+
+Distributed under the MIT License. See [`LICENSE`](LICENSE) for more information.
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- CONTACT -->
+## Contact
+
+Maintainer: [@edouard38000](https://github.com/edouard38000)
+
+Questions, bugs and ideas: [the project's issues][issues-url].
+
+Project Link: [https://github.com/edouard38000/claude-janitor](https://github.com/edouard38000/claude-janitor)
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- ACKNOWLEDGMENTS -->
+## Acknowledgments
+
+* [Best-README-Template](https://github.com/othneildrew/Best-README-Template), which this README follows
+* [Shields.io](https://shields.io) and [contrib.rocks](https://contrib.rocks), for the badges and the contributors image
+* [parallel-disk-usage](https://github.com/KSXGitHub/parallel-disk-usage), for the disk scan behind the Unreachable Floor notice
+* [huggingface_hub](https://github.com/huggingface/huggingface_hub), whose cache-cleaning rule the Model caches Bucket ports
+
+<p align="right">(<a href="#readme-top">back to top</a>)</p>
+
+
+
+<!-- MARKDOWN LINKS & IMAGES -->
+[contributors-shield]: https://img.shields.io/github/contributors/edouard38000/claude-janitor.svg?style=for-the-badge
+[contributors-url]: https://github.com/edouard38000/claude-janitor/graphs/contributors
+[stars-shield]: https://img.shields.io/github/stars/edouard38000/claude-janitor.svg?style=for-the-badge
+[stars-url]: https://github.com/edouard38000/claude-janitor/stargazers
+[issues-shield]: https://img.shields.io/github/issues/edouard38000/claude-janitor.svg?style=for-the-badge
+[issues-url]: https://github.com/edouard38000/claude-janitor/issues
+[license-shield]: https://img.shields.io/github/license/edouard38000/claude-janitor.svg?style=for-the-badge
+[license-url]: LICENSE
+[ci-shield]: https://img.shields.io/github/actions/workflow/status/edouard38000/claude-janitor/ci.yml?branch=main&style=for-the-badge&label=CI
+[ci-url]: https://github.com/edouard38000/claude-janitor/actions/workflows/ci.yml
+[issue-6]: https://github.com/edouard38000/claude-janitor/issues/6
+[issue-7]: https://github.com/edouard38000/claude-janitor/issues/7
+[issue-25]: https://github.com/edouard38000/claude-janitor/issues/25
+[Rust-badge]: https://img.shields.io/badge/Rust-000000?style=for-the-badge&logo=rust&logoColor=white
+[Rust-url]: https://www.rust-lang.org
+[clap-badge]: https://img.shields.io/badge/clap-4A4A55?style=for-the-badge&logo=rust&logoColor=white
+[clap-url]: https://github.com/clap-rs/clap
