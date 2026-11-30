@@ -290,7 +290,7 @@ GB means 10^9 bytes, as Finder counts.
 
 - [x] Core runner: Floor, Per-run cap, Run log, `report`, and the Package caches Bucket
 - [x] Hourly LaunchAgent (`install` / `uninstall`) and the freed-space notification
-- [x] Session scratch, Worktree targets and Model caches Buckets, the shared In-use check and the Unreachable Floor notice ([#7][issue-7])
+- [x] Session scratch, Worktree targets and Model caches Buckets, the shared In-use check and the Unreachable Floor notice (spec [#7][issue-7], all of its tickets merged)
 - [ ] CI and the review loop ([#25][issue-25])
 - [ ] Claude Code setup: guarded `guard.rs`, `CLAUDE.md`, CI ([#6][issue-6])
 
@@ -303,12 +303,12 @@ See the [open issues][issues-url] for everything proposed (and known issues).
 <!-- CONTRIBUTING -->
 ## Contributing
 
-Contributions are welcome. Start with [`GLOSSARY.md`](GLOSSARY.md) for the words the code and docs use, and [`docs/adr/`](docs/adr/) for the decisions behind them. Changes to [`src/guard.rs`](src/guard.rs), the only code that deletes anything, get the closest review.
+Contributions are welcome. Start with [`GLOSSARY.md`](GLOSSARY.md) for the words the code and docs use, and [`docs/adr/`](docs/adr/) for the decisions behind them. Changes to [`src/guard.rs`](src/guard.rs), through which every path deletion goes, get the closest review.
 
 1. Find or open an issue for the change
-2. Fork the project and create a branch for that one issue (`git checkout -b 123-short-name`)
+2. Fork the project and create a branch for that one issue (`git checkout -b ticket/123-short-name`)
 3. Check it with `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings` and `cargo test`
-4. Commit your changes and push the branch (`git push origin 123-short-name`)
+4. Commit your changes and push the branch (`git push origin ticket/123-short-name`)
 5. Open a pull request with `Closes #123` in the description
 
 ### Top contributors
