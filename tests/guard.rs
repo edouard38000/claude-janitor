@@ -678,7 +678,8 @@ fn a_tracked_target_in_any_letter_case_is_refused() {
     let app = h.join("code/app");
     let target = crate_repo(&app, "/target\n");
     touch(&app.join("Target/keep.rs"));
-    git(&app, &["add", "Target/keep.rs"]);
+    // -f: on a case-insensitive filesystem (macOS) "/target" also ignores "Target".
+    git(&app, &["add", "-f", "Target/keep.rs"]);
     assert_not_target(&f.guard, &target);
 }
 

@@ -1,6 +1,6 @@
 # claude-janitor
 
-Personal tool (Edouard, 2026-11-25): no automated PR review loop. Rust first.
+Public since 2026-11-30. CI (fmt, clippy, test) on GitHub-hosted runners. No review loop yet: review-loop is private, so a public repo can't call it (edouard38000/review-loop#51). Rust first.
 
 ## Agent skills
 
