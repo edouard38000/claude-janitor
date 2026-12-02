@@ -1,0 +1,1 @@
+ask src/guard.rs  # the Guard: DENYLIST, HOME_ALLOW_ROOTS and the O_NOFOLLOW removal path; every deletion goes through it
