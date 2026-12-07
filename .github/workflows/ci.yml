@@ -31,4 +31,8 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
       - name: test
-        run: cargo test
+        # Ephyra's property tests (tests/props.rs) run on a fixed seed here, so a rare case can't
+        # turn an unrelated pull request red. nightly-props.yml runs them on a new seed each night.
+        env:
+          EPHYRA_SEED: "31"
+        run: cargo test --locked

@@ -347,7 +347,9 @@ pub fn is_uuid(name: &str) -> bool {
 }
 
 /// Every uuid (lowercase) appearing anywhere in the command lines.
-fn uuids_in(lines: &[String]) -> BTreeSet<String> {
+/// `pub` only so the property tests (`tests/props.rs`, #31) can reach it.
+#[doc(hidden)]
+pub fn uuids_in(lines: &[String]) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     for line in lines {
         let l = line.to_ascii_lowercase();
@@ -384,13 +386,17 @@ fn slug_depth(slug: &str) -> usize {
     slug.split('-').filter(|c| !c.is_empty()).count()
 }
 
-fn slug_within(a: &str, b: &str) -> bool {
+/// `pub` only so the property tests (`tests/props.rs`, #31) can reach it.
+#[doc(hidden)]
+pub fn slug_within(a: &str, b: &str) -> bool {
     a.strip_prefix(b)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with('-') || b.ends_with('-'))
 }
 
 /// One folder is inside the other (or they are the same).
-fn overlaps(a: &Path, b: &Path) -> bool {
+/// `pub` only so the property tests (`tests/props.rs`, #31) can reach it.
+#[doc(hidden)]
+pub fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 

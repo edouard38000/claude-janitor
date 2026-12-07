@@ -20,3 +20,5 @@ parallel-disk-usage = { version = "0.24", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+# Property tests in tests/props.rs (#31). Pre-release, so pinned exactly.
+ephyra = "=0.0.1"
