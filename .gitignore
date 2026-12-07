@@ -1,1 +1,5 @@
 target/
+# Ephyra (#31): keep the saved inputs of known bugs, not the rest of a run's output.
+# A long run's counterexamples (.ephyra/long-runs) stay ignored with the rest.
+/.ephyra/*
+!/.ephyra/regressions/

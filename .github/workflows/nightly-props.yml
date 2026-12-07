@@ -1,0 +1,37 @@
+name: Nightly property tests
+
+# Ephyra's property tests (tests/props.rs, #31) on a new random seed every night, with more
+# inputs than CI's fixed-seed run. A failure prints an `EPHYRA_REPLAY=seed:iteration` line that
+# reruns exactly that case. GitHub-hosted like ci.yml: the repo is public and has no
+# self-hosted runner.
+on:
+  schedule:
+    - cron: "31 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  props:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: property tests (random seed)
+        env:
+          EPHYRA_TESTS: "2000"
+          EPHYRA_BUDGET_MS: "300000"
+        run: cargo test --locked --test props
+      - name: keep the counterexamples
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ephyra-counterexamples
+          path: .ephyra/
+          include-hidden-files: true
