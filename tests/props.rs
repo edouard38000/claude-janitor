@@ -374,7 +374,6 @@ fn removal_takes_only_the_accepted_path(t: Tree) -> TestResult {
 /// stored tokens, accelerate config) where it really lies: a kept entry that is a symlink to a
 /// file in the cache keeps that file.
 #[ephyra::test(config = slow(150), gen = trees())]
-#[ignore = "bug #34"]
 fn removal_spares_kept_files(t: Tree) -> TestResult {
     let w = tree::build(&t);
     let guard = builtin(&w);

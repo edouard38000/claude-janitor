@@ -721,3 +721,38 @@ fn hugging_face_tokens_and_config_are_refused() {
     assert!(f.guard.remove(&token).is_err());
     assert!(token.exists());
 }
+
+/// Bug #34, the smallest input Ephyra found: the token is a symlink to a file
+/// inside the Hugging Face cache. The directory holding that file (and the
+/// file itself) must be refused, and removing it must keep the token's data.
+#[test]
+fn a_dir_holding_a_kept_files_real_target_is_refused() {
+    let f = fixture();
+    let hf = f.home.join(".cache/huggingface");
+    let real = hf.join("Documents/sub");
+    touch(&real);
+    symlink(&real, hf.join("token")).unwrap();
+    let guard = Guard::builtin(&f.home, &f.home.join("none"), uid());
+    let dir = hf.join("Documents");
+    assert!(
+        matches!(guard.check(&dir), Err(Refusal::HoldsKept(k)) if k == real),
+        "{:?}",
+        guard.check(&dir)
+    );
+    assert!(guard.remove(&dir).is_err());
+    assert!(real.exists());
+    assert!(guard.check(&real).is_err());
+    // The same when the token turns into a symlink after the Guard was built.
+    let late = hf.join("blobs/late");
+    touch(&late);
+    fs::remove_file(hf.join("token")).unwrap();
+    symlink(&late, hf.join("token")).unwrap();
+    assert!(matches!(
+        guard.check(&hf.join("blobs")),
+        Err(Refusal::HoldsKept(_))
+    ));
+    assert!(matches!(guard.check(&late), Err(Refusal::HoldsKept(_))));
+    // A sibling dir that holds no kept target is still accepted.
+    touch(&hf.join("hub/models--x/blob"));
+    assert!(guard.check(&hf.join("hub")).is_ok());
+}

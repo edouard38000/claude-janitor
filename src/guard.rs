@@ -9,6 +9,8 @@
 //! only narrow them ([`Guard::narrowed`]). A root that is, or resolves to, an
 //! ancestor of the home dir or of a denylisted dir is dropped, and the session
 //! scratch root must be a real directory owned by the user.
+//! A path that is, or holds, a kept entry ([`KEEP_IN_ROOTS`]) where it really
+//! lies is refused, so a token symlinked into the cache keeps its target.
 //!
 //! One exception to the `.git` rule (ADR 0001): under `~/code`, a root for
 //! this exception only, the Guard allows a directory named `target` that sits
@@ -47,6 +49,8 @@ pub enum Refusal {
     SymlinkEscape(PathBuf),
     #[error("path is an allowlisted root itself")]
     AllowRoot,
+    #[error("path is or holds kept {0} (where a kept entry really lies)")]
+    HoldsKept(PathBuf),
     #[error("path is in or contains a git working tree ({0})")]
     ContainsGit(PathBuf),
     #[error("not an ignored build target: {0}")]
@@ -120,6 +124,9 @@ pub struct Guard {
     core_deny: Vec<PathBuf>,
     /// The home dir, as given and canonicalised: no root may contain it.
     homes: Vec<PathBuf>,
+    /// The kept entries ([`KEEP_IN_ROOTS`]) as given: a path that holds one
+    /// where it really lies (resolved again at each check) is refused.
+    kept: Vec<PathBuf>,
     /// `~/code`, as given and canonicalised: an allow root at or under one
     /// of these allows only the build-target exception.
     target_roots: Vec<PathBuf>,
@@ -169,12 +176,9 @@ impl Guard {
             .iter()
             .flat_map(|d| with_canonical(home.join(d)))
             .collect();
+        let kept: Vec<PathBuf> = KEEP_IN_ROOTS.iter().map(|d| home.join(d)).collect();
         let mut deny = core_deny.clone();
-        deny.extend(
-            KEEP_IN_ROOTS
-                .iter()
-                .flat_map(|d| with_canonical(home.join(d))),
-        );
+        deny.extend(kept.iter().cloned().flat_map(with_canonical));
         let scratch = scratch_base.join(format!("claude-{uid}"));
         let target_roots = with_canonical(home.join(TARGET_ROOT));
         let mut lexical: Vec<PathBuf> = HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)).collect();
@@ -197,6 +201,7 @@ impl Guard {
             core_deny,
             deny,
             homes,
+            kept,
             target_roots,
         }
     }
@@ -207,6 +212,7 @@ impl Guard {
     /// entries are added to the denylist. This can never widen the Guard.
     pub fn narrowed(self, allow_roots: Option<&[PathBuf]>, extra_deny: &[PathBuf]) -> Guard {
         let homes = self.homes;
+        let kept = self.kept;
         let target_roots = self.target_roots;
         let core_deny = self.core_deny;
         let mut deny = self.deny;
@@ -242,6 +248,7 @@ impl Guard {
             deny,
             core_deny,
             homes,
+            kept,
             target_roots,
         }
     }
@@ -257,6 +264,18 @@ impl Guard {
             .filter(|r| p.starts_with(r))
             .max_by_key(|r| r.components().count())
             .map(PathBuf::as_path)
+    }
+
+    /// A kept entry, resolved now, that is or lies inside `real` (a
+    /// canonical parent joined with a leaf). A kept entry can be a symlink
+    /// (say the Hugging Face token pointing at a file in the cache): removing
+    /// the directory that holds its target would delete the kept data.
+    fn kept_inside(&self, real: &Path) -> Option<PathBuf> {
+        self.kept
+            .iter()
+            .cloned()
+            .flat_map(with_canonical)
+            .find(|k| k.starts_with(real))
     }
 
     fn denied_by(&self, p: &Path) -> Option<&Path> {
@@ -303,6 +322,12 @@ impl Guard {
         }
         if real == root {
             return Err(Refusal::AllowRoot);
+        }
+        // Before the build-target exception: a kept entry may point into a
+        // `target/` too. A symlink leaf holds nothing (unlinking it never
+        // touches its target), and a canonical path never runs through one.
+        if let Some(k) = self.kept_inside(&real) {
+            return Err(Refusal::HoldsKept(k));
         }
         if let Some(code) = self.target_roots.iter().find(|t| root.starts_with(t)) {
             return build_target(&real, &real_parent, &meta, code);

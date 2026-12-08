@@ -242,7 +242,7 @@ If any probe fails (the process listing, the cwd listing, an unreadable cargo-qu
 
 Every path deletion goes through the Guard, which refuses:
 
-- anything under `~/Movies`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents` (iCloud), `~/.claude/projects` and the Hugging Face login and config files in its cache (`~/.cache/huggingface/token`, `stored_tokens`, `accelerate`);
+- anything under `~/Movies`, `~/Documents`, `~/Desktop`, `~/Downloads`, `~/Pictures`, `~/Music`, `~/Library/Mobile Documents` (iCloud), `~/.claude/projects` and the Hugging Face login and config files in its cache (`~/.cache/huggingface/token`, `stored_tokens`, `accelerate`), and any directory that holds where one of those really lies (a token that is a symlink to a file in the cache keeps that file);
 - anything outside the allowlisted roots `~/.cache/uv`, `~/.npm/_cacache`, `~/Library/Caches/pip`, `~/.cache/huggingface`, `~/.cache/torch`, `/private/tmp/claude-<uid>` and `~/code`, and those roots themselves;
 - paths that leave their root through a symlink (parent directories are canonicalised first; removal never follows symlinks);
 - any directory that contains `.git` at any depth, or that sits inside one that does, with one exception (ADR 0001).
