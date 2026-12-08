@@ -287,6 +287,19 @@ fn one_uv_install_among_old_uvx_holders_blocks_the_force() {
 }
 
 #[test]
+fn an_unreadable_holder_row_blocks_the_force() {
+    // #33: the second holder's etime overflows u64. Its row must not be taken
+    // as an exited process, or the prune would be forced past it.
+    let w = World::new();
+    let mut table = old_uvx_table();
+    table.push_str(&ps(&[(5000, 1, "307445734561825861:0:0", "uv sync")]));
+    let (outcome, detail, calls) = w.run(in_use("4242\n5000\n", table));
+    assert_eq!(outcome, "skipped");
+    assert!(detail.unwrap().contains("5000 unreadable"));
+    assert!(!calls.iter().any(|c| c == FORCED), "{calls:?}");
+}
+
+#[test]
 fn a_failed_holder_lookup_skips_without_force() {
     let w = World::new();
     let mut cmds = in_use("", old_uvx_table());

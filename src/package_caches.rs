@@ -10,7 +10,7 @@
 //! `uv_alert_after_runs` such skipped Runs in a row, one notification names
 //! the holders; a successful prune resets the count.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -233,15 +233,20 @@ struct PsRow {
     command: String,
 }
 
-fn parse_ps(stdout: &str) -> HashMap<u32, PsRow> {
+/// The readable rows by pid, and the pids whose row is there but unreadable
+/// (a bad ppid or etime): the caller must not take such a pid as exited.
+fn parse_ps(stdout: &str) -> (HashMap<u32, PsRow>, HashSet<u32>) {
     let mut rows = HashMap::new();
+    let mut unreadable = HashSet::new();
     for line in stdout.lines() {
         let mut it = line.split_whitespace();
-        let (Some(pid), Some(ppid), Some(etime)) = (it.next(), it.next(), it.next()) else {
+        let Some(Ok(pid)) = it.next().map(str::parse::<u32>) else {
             continue;
         };
-        let (Ok(pid), Ok(ppid), Some(uptime)) = (pid.parse(), ppid.parse(), parse_etime(etime))
+        let (Some(Ok(ppid)), Some(Some(uptime))) =
+            (it.next().map(str::parse), it.next().map(parse_etime))
         else {
+            unreadable.insert(pid);
             continue;
         };
         rows.insert(
@@ -253,7 +258,7 @@ fn parse_ps(stdout: &str) -> HashMap<u32, PsRow> {
             },
         );
     }
-    rows
+    (rows, unreadable)
 }
 
 /// Classify the holders `pids` against the process table `ps`.
@@ -358,7 +363,13 @@ impl PackageCaches {
         if ps.status != Some(0) {
             return Err(format!("ps failed: {}", tail(&ps.stderr)));
         }
-        let holders = holders_from(&pids, &parse_ps(&ps.stdout));
+        let (table, unreadable) = parse_ps(&ps.stdout);
+        // A holder whose row we can't read is a failed probe, not an exited
+        // process: dropping it could force the prune past a live uv.
+        if let Some(pid) = pids.iter().find(|p| unreadable.contains(p)) {
+            return Err(format!("ps row for lock holder {pid} unreadable"));
+        }
+        let holders = holders_from(&pids, &table);
         if holders.is_empty() {
             return Err(NO_HOLDER.into());
         }
@@ -527,7 +538,7 @@ mod tests {
         for huge in [
             "768614336404564651-0:0",                      // days * 24
             "307445734561825861:0:0",                      // hours * 60
-            "37:18446744073709551615:92",                  // minutes * 60
+            "37:18446744073709551615:92",                  // + minutes
             "18446744073709551615:1:18446744073709551614", // hours * 60
             "18446744073709551615:0",                      // minutes * 60, mm:ss form
             "1-0:0:18446744073709551615",                  // + seconds
@@ -539,8 +550,10 @@ mod tests {
             parse_etime("0:0:18446744073709551615"),
             Some(Duration::from_secs(u64::MAX))
         );
-        // parse_ps skips such a row instead of giving it a wrong age.
-        assert!(parse_ps("7 1 307445734561825861:0:0 uvx foo\n").is_empty());
+        // parse_ps gives such a row no age: it lists the pid as unreadable.
+        let (rows, unreadable) = parse_ps("7 1 307445734561825861:0:0 uvx foo\n");
+        assert!(rows.is_empty());
+        assert_eq!(unreadable, HashSet::from([7]));
     }
 
     #[test]
@@ -587,7 +600,7 @@ mod tests {
 
     #[test]
     fn classifies_holders_through_their_parents() {
-        let table = parse_ps(
+        let (table, _) = parse_ps(
             "1 0 1-00:00:00 /sbin/launchd\n\
              10 1 30:00 uvx srv\n\
              11 10 29:00 python srv\n\
