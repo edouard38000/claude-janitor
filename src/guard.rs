@@ -49,8 +49,8 @@ pub enum Refusal {
     SymlinkEscape(PathBuf),
     #[error("path is an allowlisted root itself")]
     AllowRoot,
-    #[error("path is or holds kept {0} (where a kept entry really lies)")]
-    HoldsKept(PathBuf),
+    #[error("path is or holds {1}, where kept {0} really lies")]
+    HoldsKept(PathBuf, PathBuf),
     #[error("path is in or contains a git working tree ({0})")]
     ContainsGit(PathBuf),
     #[error("not an ignored build target: {0}")]
@@ -266,16 +266,20 @@ impl Guard {
             .map(PathBuf::as_path)
     }
 
-    /// A kept entry, resolved now, that is or lies inside `real` (a
-    /// canonical parent joined with a leaf). A kept entry can be a symlink
-    /// (say the Hugging Face token pointing at a file in the cache): removing
-    /// the directory that holds its target would delete the kept data.
-    fn kept_inside(&self, real: &Path) -> Option<PathBuf> {
-        self.kept
-            .iter()
-            .cloned()
-            .flat_map(with_canonical)
-            .find(|k| k.starts_with(real))
+    /// Refuse `real` (a canonical parent joined with a leaf) when it is or
+    /// holds a place where a kept entry's data lies, resolved now (see
+    /// [`kept_places`]). A kept entry can be a symlink, say the Hugging Face
+    /// token pointing at a file in the cache: removing the directory that
+    /// holds its target, or a link along the way, would lose the kept data.
+    fn check_kept(&self, real: &Path) -> Result<(), Refusal> {
+        for k in &self.kept {
+            let places = kept_places(k)
+                .map_err(|e| Refusal::Unresolvable(format!("kept {}: {e}", k.display())))?;
+            if let Some(p) = places.into_iter().find(|p| p.starts_with(real)) {
+                return Err(Refusal::HoldsKept(k.clone(), p));
+            }
+        }
+        Ok(())
     }
 
     fn denied_by(&self, p: &Path) -> Option<&Path> {
@@ -326,9 +330,7 @@ impl Guard {
         // Before the build-target exception: a kept entry may point into a
         // `target/` too. A symlink leaf holds nothing (unlinking it never
         // touches its target), and a canonical path never runs through one.
-        if let Some(k) = self.kept_inside(&real) {
-            return Err(Refusal::HoldsKept(k));
-        }
+        self.check_kept(&real)?;
         if let Some(code) = self.target_roots.iter().find(|t| root.starts_with(t)) {
             return build_target(&real, &real_parent, &meta, code);
         }
@@ -414,6 +416,65 @@ impl Guard {
             .map_err(|source| io_err(freed, source))?;
         Ok(freed)
     }
+}
+
+/// Most places [`kept_places`] visits before it gives up (fail closed).
+const KEPT_PLACES_MAX: usize = 100_000;
+
+/// Every place where the data of the kept entry `entry` lies: each hop of
+/// its symlink chain (parent directories canonicalised, the leaf not
+/// followed), and for a directory, the same for each entry inside it. A
+/// missing hop ends its chain (nothing lies there); any other error, or too
+/// many places, is an error, so the caller refuses rather than guess.
+fn kept_places(entry: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![entry.to_path_buf()];
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    while let Some(mut p) = todo.pop() {
+        loop {
+            if out.len() >= KEPT_PLACES_MAX {
+                return Err(io::Error::other("too many places to resolve"));
+            }
+            let here = match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) => match parent.canonicalize() {
+                    Ok(d) => d.join(name),
+                    Err(e) if gone(&e) => {
+                        out.push(p);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                },
+                // A path ending in `..` (or `/`): resolve it whole.
+                _ => match p.canonicalize() {
+                    Ok(d) => d,
+                    Err(e) if gone(&e) => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            if !seen.insert(here.clone()) {
+                break;
+            }
+            out.push(here.clone());
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(m) => m,
+                Err(e) if gone(&e) => break,
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() {
+                let to = fs::read_link(&here)?;
+                p = here.parent().unwrap_or(Path::new("/")).join(to);
+                continue;
+            }
+            if meta.is_dir() {
+                for e in fs::read_dir(&here)? {
+                    todo.push(e?.path());
+                }
+            }
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// The build-target exception (ADR 0001), for a path `real` (canonical
