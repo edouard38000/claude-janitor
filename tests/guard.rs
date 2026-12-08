@@ -168,6 +168,44 @@ fn symlink_escapes_are_refused() {
     assert_case(&f.guard, &docs_link.join("thesis.pdf"), Want::Escape);
 }
 
+/// #35: a path that leaves its root through a symlink into another allowed
+/// root is an escape, not an entry of the other root.
+#[test]
+fn a_symlink_from_one_root_into_another_is_an_escape() {
+    let f = fixture();
+    let h = &f.home;
+    touch(&h.join(".cache/torch/y/x"));
+    symlink(h.join(".cache/torch/y"), h.join(".cache/uv/a")).unwrap();
+    let guard = Guard::builtin(&f.home, &f.home.parent().unwrap().join("tmp"), uid());
+    assert_case(&guard, &h.join(".cache/uv/a/x"), Want::Escape);
+    // The link itself is a leaf, never followed: unlinking it is fine.
+    assert_case(&guard, &h.join(".cache/uv/a"), Want::Accept);
+    // A root that is itself a symlink into another root doesn't leave itself.
+    touch(&h.join(".cache/torch/hub/m"));
+    fs::remove_dir_all(h.join(".cache/uv")).unwrap();
+    symlink(h.join(".cache/torch/hub"), h.join(".cache/uv")).unwrap();
+    let guard = Guard::builtin(&f.home, &f.home.parent().unwrap().join("tmp"), uid());
+    assert_case(&guard, &h.join(".cache/uv/m"), Want::Accept);
+    // Nor does a path with no symlink on it, below the dir that root resolves to.
+    assert_case(&guard, &h.join(".cache/torch/hub/m"), Want::Accept);
+}
+
+/// #35, narrowed: a config root that is a symlink out of its built-in root
+/// (`~/code/link` to `~/.cache/torch`) doesn't let a path leave `~/code`
+/// with it. The smallest input `narrowing_never_widens` found.
+#[test]
+fn a_narrowed_root_symlinked_into_another_root_is_an_escape() {
+    let f = fixture();
+    let h = &f.home;
+    touch(&h.join(".cache/torch/sub/target/x"));
+    symlink(h.join(".cache/torch"), h.join("code/link")).unwrap();
+    let guard = Guard::builtin(&f.home, &f.home.parent().unwrap().join("tmp"), uid());
+    let narrowed = guard.clone().narrowed(Some(&[h.join("code/link")]), &[]);
+    for g in [&guard, &narrowed] {
+        assert_case(g, &h.join("code/link/sub/target"), Want::Escape);
+    }
+}
+
 #[test]
 fn parent_components_and_relative_paths_are_refused() {
     let f = fixture();

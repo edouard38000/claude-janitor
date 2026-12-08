@@ -270,6 +270,76 @@ fn guard_accepts_only_what_the_rules_allow(t: Tree) -> TestResult {
     TestResult::Pass
 }
 
+/// A path that leaves its root through a symlink into another allowlisted root is refused as
+/// `SymlinkEscape` (README "The Guard", #35), unless it is denylisted as written. Its trees
+/// swap roots for symlinks into other roots and link dirs from one root into another.
+#[ephyra::test(config = slow(150), gen = trees())]
+fn a_path_into_another_root_is_an_escape(t: Tree) -> TestResult {
+    let w = tree::build(&t);
+    let guard = builtin(&w);
+    let mut crossings = 0;
+    for p in &w.probes {
+        if p.components().any(|c| c == std::path::Component::ParentDir) {
+            continue;
+        }
+        if w.crosses_roots(p) != Some(true) {
+            continue;
+        }
+        crossings += 1;
+        match guard.check(p) {
+            Err(Refusal::SymlinkEscape(_)) => {}
+            Err(Refusal::Denylisted(_)) if w.lexically_denied(p) => {}
+            got => {
+                return TestResult::fail(format!(
+                    "{} leaves its root into another, got {got:?}",
+                    p.display()
+                ))
+            }
+        }
+    }
+    cover(crossings > 0, "a path into another root");
+    TestResult::Pass
+}
+
+/// The crossing oracle and the Guard agree on a fixed tree (#35): at the CI size the generated
+/// trees seldom link one root into another, so this fails if crossings stop being seen.
+#[test]
+fn a_fixed_tree_has_a_path_into_another_root() {
+    use tree::{Base, Node, Scratch};
+    let at = |base, names: &[&'static str]| Spot {
+        base,
+        names: names.to_vec(),
+    };
+    let uv = Base::Root(0);
+    let torch = Base::Root(4);
+    let t = Tree {
+        home_via_link: false,
+        scratch: Scratch::Dir,
+        swaps: vec![],
+        repos: vec![],
+        nodes: vec![
+            Node::File(at(torch, &["a", "b"])),
+            Node::Link(at(uv, &["sub"]), at(torch, &["a"])),
+        ],
+        probes: vec![],
+        pick: 0,
+    };
+    let w = tree::build(&t);
+    let guard = builtin(&w);
+    let crossing = w.path(&at(uv, &["sub", "b"]));
+    assert_eq!(w.crosses_roots(&crossing), Some(true));
+    assert!(matches!(
+        guard.check(&crossing),
+        Err(Refusal::SymlinkEscape(_))
+    ));
+    // The link itself and the file where it lies are no crossings, and are accepted.
+    for p in [at(uv, &["sub"]), at(torch, &["a", "b"])] {
+        let p = w.path(&p);
+        assert_eq!(w.crosses_roots(&p), Some(false), "{}", p.display());
+        assert!(guard.check(&p).is_ok(), "{}", p.display());
+    }
+}
+
 /// The oracle and the generated trees do what the properties need: on a fixed tree, the Guard
 /// accepts a cache file and an ignored `target/`, and refuses what the README refuses
 /// (Ephyra's `cover` only reports, so this is what fails if accepts stop happening).
