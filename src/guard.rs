@@ -325,7 +325,8 @@ impl Guard {
         };
         // A path that leaves its root through a symlink into another root is
         // an escape too (#35): below its root as written, it must stay below
-        // where that root resolves. (The root itself is a leaf, not followed.)
+        // where that root resolves now. A path that is a root itself is
+        // skipped: its last name is never followed (it is refused below).
         // Its built-in root too: a narrowed root symlinked out of its
         // built-in one must not let a path out with it.
         let builtin_root = deepest_root(&self.builtin_allow, path);
