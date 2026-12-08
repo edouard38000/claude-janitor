@@ -118,6 +118,10 @@ const TARGET_DIR: &str = "target";
 #[derive(Debug, Clone)]
 pub struct Guard {
     allow: Vec<PathBuf>,
+    /// The built-in roots, never narrowed: the `.git` walk in [`Guard::check`]
+    /// goes up to the built-in root, so narrowing to a root below a `.git`
+    /// can't hide that `.git`.
+    builtin_allow: Vec<PathBuf>,
     deny: Vec<PathBuf>,
     /// The compiled-in denylist only: a root may not contain one of these.
     /// (A config `extra_deny` entry inside a root just carves it out.)
@@ -197,6 +201,7 @@ impl Guard {
         allow.sort();
         allow.dedup();
         Guard {
+            builtin_allow: allow.clone(),
             allow,
             core_deny,
             deny,
@@ -245,6 +250,7 @@ impl Guard {
         allow.dedup();
         Guard {
             allow,
+            builtin_allow: self.builtin_allow,
             deny,
             core_deny,
             homes,
@@ -259,11 +265,7 @@ impl Guard {
     }
 
     fn root_of(&self, p: &Path) -> Option<&Path> {
-        self.allow
-            .iter()
-            .filter(|r| p.starts_with(r))
-            .max_by_key(|r| r.components().count())
-            .map(PathBuf::as_path)
+        deepest_root(&self.allow, p)
     }
 
     /// Refuse `real` (a canonical parent joined with a leaf) when it is or
@@ -346,6 +348,10 @@ impl Guard {
         }
 
         // `.git` in the path itself or in any directory from the root down.
+        // The walk goes up to the built-in root, not a narrowed one: a config
+        // root below a `.git` must not hide it (#32). Every narrowed root lies
+        // inside a built-in one, so this is never shallower than `root`.
+        let walk_to = deepest_root(&self.builtin_allow, &real).unwrap_or(root);
         let mut dir = Some(real.as_path());
         while let Some(d) = dir {
             if d.file_name().is_some_and(|n| n == ".git") {
@@ -355,7 +361,7 @@ impl Guard {
             if fs::symlink_metadata(&dot_git).is_ok() {
                 return Err(Refusal::ContainsGit(dot_git));
             }
-            if d == root {
+            if d == walk_to {
                 break;
             }
             dir = d.parent();
@@ -416,6 +422,15 @@ impl Guard {
             .map_err(|source| io_err(freed, source))?;
         Ok(freed)
     }
+}
+
+/// The deepest of `roots` that `p` lies under.
+fn deepest_root<'a>(roots: &'a [PathBuf], p: &Path) -> Option<&'a Path> {
+    roots
+        .iter()
+        .filter(|r| p.starts_with(r))
+        .max_by_key(|r| r.components().count())
+        .map(PathBuf::as_path)
 }
 
 /// Most places [`kept_places`] visits before it gives up (fail closed).
