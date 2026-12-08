@@ -547,7 +547,6 @@ fn uuids_in_finds_every_uuid(input: (Vec<String>, Vec<String>)) -> TestResult {
 
 /// Property 4. `parse_etime` never panics, whatever numbers `ps` (or anything else) prints.
 #[ephyra::test(config = props(2000), gen = text::etime)]
-#[ignore = "bug #33"]
 fn parse_etime_never_panics(s: String) -> bool {
     classify(parse_etime(&s).is_some(), "parsed");
     true

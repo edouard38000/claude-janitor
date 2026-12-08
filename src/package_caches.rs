@@ -186,6 +186,8 @@ fn tail(s: &str) -> String {
 }
 
 /// `[[dd-]hh:]mm:ss`, as `ps -o etime` prints it on macOS and Linux.
+/// `None` for anything else, including fields too large to add up in a `u64`
+/// of seconds: a garbled `ps` line is skipped, never given a wrapped age.
 pub fn parse_etime(s: &str) -> Option<Duration> {
     let (days, rest) = match s.split_once('-') {
         Some((d, r)) => (d.parse::<u64>().ok()?, r),
@@ -200,7 +202,10 @@ pub fn parse_etime(s: &str) -> Option<Duration> {
         [h, m, s] => (*h, *m, *s),
         _ => return None,
     };
-    Some(Duration::from_secs(((days * 24 + h) * 60 + m) * 60 + sec))
+    let hours = days.checked_mul(24)?.checked_add(h)?;
+    let minutes = hours.checked_mul(60)?.checked_add(m)?;
+    let secs = minutes.checked_mul(60)?.checked_add(sec)?;
+    Some(Duration::from_secs(secs))
 }
 
 fn program_name(command: &str) -> &str {
@@ -514,6 +519,28 @@ mod tests {
         for bad in ["", "5", "a:b", "1-2", "1:2:3:4"] {
             assert_eq!(parse_etime(bad), None, "{bad}");
         }
+    }
+
+    #[test]
+    fn parse_etime_rejects_out_of_range_fields() {
+        // #33: these overflowed u64 (a panic in debug, a wrapped age in release).
+        for huge in [
+            "768614336404564651-0:0",                      // days * 24
+            "307445734561825861:0:0",                      // hours * 60
+            "37:18446744073709551615:92",                  // minutes * 60
+            "18446744073709551615:1:18446744073709551614", // hours * 60
+            "18446744073709551615:0",                      // minutes * 60, mm:ss form
+            "1-0:0:18446744073709551615",                  // + seconds
+        ] {
+            assert_eq!(parse_etime(huge), None, "{huge}");
+        }
+        // The largest total still fits.
+        assert_eq!(
+            parse_etime("0:0:18446744073709551615"),
+            Some(Duration::from_secs(u64::MAX))
+        );
+        // parse_ps skips such a row instead of giving it a wrong age.
+        assert!(parse_ps("7 1 307445734561825861:0:0 uvx foo\n").is_empty());
     }
 
     #[test]
