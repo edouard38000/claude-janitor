@@ -547,10 +547,40 @@ fn uuids_in_finds_every_uuid(input: (Vec<String>, Vec<String>)) -> TestResult {
 
 /// Property 4. `parse_etime` never panics, whatever numbers `ps` (or anything else) prints.
 #[ephyra::test(config = props(2000), gen = text::etime)]
-#[ignore = "bug #33"]
 fn parse_etime_never_panics(s: String) -> bool {
     classify(parse_etime(&s).is_some(), "parsed");
     true
+}
+
+/// The same total in `u128`, where no `ps` field can overflow it.
+fn etime_secs_u128(s: &str) -> Option<u128> {
+    let (days, rest) = match s.split_once('-') {
+        Some((d, r)) => (d.parse::<u64>().ok()?, r),
+        None => (0, s),
+    };
+    let parts: Vec<u64> = rest
+        .split(':')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    let (h, m, sec) = match parts[..] {
+        [m, s] => (0, m, s),
+        [h, m, s] => (h, m, s),
+        _ => return None,
+    };
+    let [days, h, m, sec] = [days, h, m, sec].map(u128::from);
+    Some(((days * 24 + h) * 60 + m) * 60 + sec)
+}
+
+/// #33: `parse_etime` gives the exact total when it fits in a `u64` of
+/// seconds and `None` when it doesn't, never a wrapped value.
+#[ephyra::test(config = props(2000), gen = text::etime)]
+fn parse_etime_never_wraps(s: String) -> TestResult {
+    let want = etime_secs_u128(&s).and_then(|v| u64::try_from(v).ok());
+    classify(want.is_none() && etime_secs_u128(&s).is_some(), "too large");
+    match parse_etime(&s) {
+        got if got == want.map(Duration::from_secs) => TestResult::Pass,
+        got => TestResult::fail(format!("{s:?} read as {got:?}, want {want:?}s")),
+    }
 }
 
 /// `parse_etime` reads what `ps -o etime` prints as the time it stands for.
