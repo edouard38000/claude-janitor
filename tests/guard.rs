@@ -721,3 +721,124 @@ fn hugging_face_tokens_and_config_are_refused() {
     assert!(f.guard.remove(&token).is_err());
     assert!(token.exists());
 }
+
+/// Bug #34, the smallest input Ephyra found: the token is a symlink to a file
+/// inside the Hugging Face cache. The directory holding that file (and the
+/// file itself) must be refused, and removing it must keep the token's data.
+#[test]
+fn a_dir_holding_a_kept_files_real_target_is_refused() {
+    let f = fixture();
+    let hf = f.home.join(".cache/huggingface");
+    let real = hf.join("Documents/sub");
+    touch(&real);
+    symlink(&real, hf.join("token")).unwrap();
+    let guard = Guard::builtin(&f.home, &f.home.join("none"), uid());
+    let dir = hf.join("Documents");
+    assert!(
+        matches!(guard.check(&dir), Err(Refusal::HoldsKept(_, at)) if at == real),
+        "{:?}",
+        guard.check(&dir)
+    );
+    assert!(guard.remove(&dir).is_err());
+    assert!(real.exists());
+    assert!(guard.check(&real).is_err());
+    // The same when the token turns into a symlink after the Guard was built.
+    let late = hf.join("blobs/late");
+    touch(&late);
+    fs::remove_file(hf.join("token")).unwrap();
+    symlink(&late, hf.join("token")).unwrap();
+    assert!(matches!(
+        guard.check(&hf.join("blobs")),
+        Err(Refusal::HoldsKept(..))
+    ));
+    assert!(matches!(guard.check(&late), Err(Refusal::HoldsKept(..))));
+    // A sibling dir that holds no kept target is still accepted.
+    touch(&hf.join("hub/models--x/blob"));
+    assert!(guard.check(&hf.join("hub")).is_ok());
+}
+
+fn holds_kept(guard: &Guard, p: &Path) -> bool {
+    matches!(guard.check(p), Err(Refusal::HoldsKept(..)))
+}
+
+/// Every link of the token's symlink chain is kept, so removing a dir that
+/// holds a middle link can't dangle the token and free its target later.
+#[test]
+fn every_link_of_a_kept_symlink_chain_is_refused() {
+    let f = fixture();
+    let hf = f.home.join(".cache/huggingface");
+    let file = hf.join("b/file");
+    touch(&file);
+    fs::create_dir_all(hf.join("a")).unwrap();
+    symlink("../b/file", hf.join("a/link2")).unwrap();
+    symlink(hf.join("a/link2"), hf.join("token")).unwrap();
+    for p in ["a", "a/link2", "b", "b/file"] {
+        assert!(
+            holds_kept(&f.guard, &hf.join(p)),
+            "{p}: {:?}",
+            f.guard.check(&hf.join(p))
+        );
+    }
+    // A loop ends its chain without refusing everything else.
+    fs::remove_file(hf.join("a/link2")).unwrap();
+    symlink(hf.join("token"), hf.join("a/link2")).unwrap();
+    touch(&hf.join("hub/x"));
+    assert!(holds_kept(&f.guard, &hf.join("a")));
+    assert!(f.guard.check(&hf.join("hub")).is_ok());
+}
+
+/// A link inside the kept `accelerate` dir keeps its target.
+#[test]
+fn a_link_inside_kept_accelerate_keeps_its_target() {
+    let f = fixture();
+    let hf = f.home.join(".cache/huggingface");
+    let cfg = hf.join("hub/x/cfg.yaml");
+    touch(&cfg);
+    fs::create_dir_all(hf.join("accelerate")).unwrap();
+    symlink(&cfg, hf.join("accelerate/default_config.yaml")).unwrap();
+    assert!(holds_kept(&f.guard, &hf.join("hub")));
+    assert!(holds_kept(&f.guard, &cfg));
+}
+
+/// A token pointing into an ignored `target/` under ~/code keeps that
+/// target, and a narrowed Guard keeps the rule.
+#[test]
+fn a_kept_target_inside_a_build_target_or_under_a_narrowed_guard_is_refused() {
+    let f = fixture();
+    let target = crate_repo(&f.home.join("code/kt"), "target/\n");
+    touch(&target.join("debug/tok"));
+    let hf = f.home.join(".cache/huggingface");
+    fs::create_dir_all(&hf).unwrap();
+    assert!(
+        f.guard.check(&target).is_ok(),
+        "{:?}",
+        f.guard.check(&target)
+    );
+    symlink(target.join("debug/tok"), hf.join("token")).unwrap();
+    assert!(holds_kept(&f.guard, &target));
+    touch(&hf.join("hub/tok"));
+    fs::remove_file(hf.join("token")).unwrap();
+    symlink(hf.join("hub/tok"), hf.join("token")).unwrap();
+    let narrow = f.guard.clone().narrowed(Some(&[hf.join("hub")]), &[]);
+    assert!(holds_kept(&narrow, &hf.join("hub/tok")));
+}
+
+/// A kept entry that can't be resolved (here: an unreadable dir on its
+/// chain) refuses every path, rather than guess where its data lies.
+#[test]
+fn an_unresolvable_kept_entry_fails_closed() {
+    use std::os::unix::fs::PermissionsExt;
+    if uid() == 0 {
+        return; // root reads through mode 000
+    }
+    let f = fixture();
+    let hf = f.home.join(".cache/huggingface");
+    let locked = hf.join("locked");
+    touch(&locked.join("sub"));
+    symlink(locked.join("sub"), hf.join("token")).unwrap();
+    touch(&hf.join("hub/x"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    let got = f.guard.check(&hf.join("hub"));
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(got, Err(Refusal::Unresolvable(_))), "{got:?}");
+}

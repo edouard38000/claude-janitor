@@ -9,6 +9,8 @@
 //! only narrow them ([`Guard::narrowed`]). A root that is, or resolves to, an
 //! ancestor of the home dir or of a denylisted dir is dropped, and the session
 //! scratch root must be a real directory owned by the user.
+//! A path that is, or holds, a kept entry ([`KEEP_IN_ROOTS`]) where it really
+//! lies is refused, so a token symlinked into the cache keeps its target.
 //!
 //! One exception to the `.git` rule (ADR 0001): under `~/code`, a root for
 //! this exception only, the Guard allows a directory named `target` that sits
@@ -47,6 +49,8 @@ pub enum Refusal {
     SymlinkEscape(PathBuf),
     #[error("path is an allowlisted root itself")]
     AllowRoot,
+    #[error("path is or holds {1}, where kept {0} really lies")]
+    HoldsKept(PathBuf, PathBuf),
     #[error("path is in or contains a git working tree ({0})")]
     ContainsGit(PathBuf),
     #[error("not an ignored build target: {0}")]
@@ -120,6 +124,9 @@ pub struct Guard {
     core_deny: Vec<PathBuf>,
     /// The home dir, as given and canonicalised: no root may contain it.
     homes: Vec<PathBuf>,
+    /// The kept entries ([`KEEP_IN_ROOTS`]) as given: a path that holds one
+    /// where it really lies (resolved again at each check) is refused.
+    kept: Vec<PathBuf>,
     /// `~/code`, as given and canonicalised: an allow root at or under one
     /// of these allows only the build-target exception.
     target_roots: Vec<PathBuf>,
@@ -169,12 +176,9 @@ impl Guard {
             .iter()
             .flat_map(|d| with_canonical(home.join(d)))
             .collect();
+        let kept: Vec<PathBuf> = KEEP_IN_ROOTS.iter().map(|d| home.join(d)).collect();
         let mut deny = core_deny.clone();
-        deny.extend(
-            KEEP_IN_ROOTS
-                .iter()
-                .flat_map(|d| with_canonical(home.join(d))),
-        );
+        deny.extend(kept.iter().cloned().flat_map(with_canonical));
         let scratch = scratch_base.join(format!("claude-{uid}"));
         let target_roots = with_canonical(home.join(TARGET_ROOT));
         let mut lexical: Vec<PathBuf> = HOME_ALLOW_ROOTS.iter().map(|r| home.join(r)).collect();
@@ -197,6 +201,7 @@ impl Guard {
             core_deny,
             deny,
             homes,
+            kept,
             target_roots,
         }
     }
@@ -207,6 +212,7 @@ impl Guard {
     /// entries are added to the denylist. This can never widen the Guard.
     pub fn narrowed(self, allow_roots: Option<&[PathBuf]>, extra_deny: &[PathBuf]) -> Guard {
         let homes = self.homes;
+        let kept = self.kept;
         let target_roots = self.target_roots;
         let core_deny = self.core_deny;
         let mut deny = self.deny;
@@ -242,6 +248,7 @@ impl Guard {
             deny,
             core_deny,
             homes,
+            kept,
             target_roots,
         }
     }
@@ -257,6 +264,22 @@ impl Guard {
             .filter(|r| p.starts_with(r))
             .max_by_key(|r| r.components().count())
             .map(PathBuf::as_path)
+    }
+
+    /// Refuse `real` (a canonical parent joined with a leaf) when it is or
+    /// holds a place where a kept entry's data lies, resolved now (see
+    /// [`kept_places`]). A kept entry can be a symlink, say the Hugging Face
+    /// token pointing at a file in the cache: removing the directory that
+    /// holds its target, or a link along the way, would lose the kept data.
+    fn check_kept(&self, real: &Path) -> Result<(), Refusal> {
+        for k in &self.kept {
+            let places = kept_places(k)
+                .map_err(|e| Refusal::Unresolvable(format!("kept {}: {e}", k.display())))?;
+            if let Some(p) = places.into_iter().find(|p| p.starts_with(real)) {
+                return Err(Refusal::HoldsKept(k.clone(), p));
+            }
+        }
+        Ok(())
     }
 
     fn denied_by(&self, p: &Path) -> Option<&Path> {
@@ -304,6 +327,10 @@ impl Guard {
         if real == root {
             return Err(Refusal::AllowRoot);
         }
+        // Before the build-target exception: a kept entry may point into a
+        // `target/` too. A symlink leaf holds nothing (unlinking it never
+        // touches its target), and a canonical path never runs through one.
+        self.check_kept(&real)?;
         if let Some(code) = self.target_roots.iter().find(|t| root.starts_with(t)) {
             return build_target(&real, &real_parent, &meta, code);
         }
@@ -389,6 +416,65 @@ impl Guard {
             .map_err(|source| io_err(freed, source))?;
         Ok(freed)
     }
+}
+
+/// Most places [`kept_places`] visits before it gives up (fail closed).
+const KEPT_PLACES_MAX: usize = 100_000;
+
+/// Every place where the data of the kept entry `entry` lies: each hop of
+/// its symlink chain (parent directories canonicalised, the leaf not
+/// followed), and for a directory, the same for each entry inside it. A
+/// missing hop ends its chain (nothing lies there); any other error, or too
+/// many places, is an error, so the caller refuses rather than guess.
+fn kept_places(entry: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut todo = vec![entry.to_path_buf()];
+    let gone = |e: &io::Error| e.kind() == io::ErrorKind::NotFound;
+    while let Some(mut p) = todo.pop() {
+        loop {
+            if out.len() >= KEPT_PLACES_MAX {
+                return Err(io::Error::other("too many places to resolve"));
+            }
+            let here = match (p.parent(), p.file_name()) {
+                (Some(parent), Some(name)) => match parent.canonicalize() {
+                    Ok(d) => d.join(name),
+                    Err(e) if gone(&e) => {
+                        out.push(p);
+                        break;
+                    }
+                    Err(e) => return Err(e),
+                },
+                // A path ending in `..` (or `/`): resolve it whole.
+                _ => match p.canonicalize() {
+                    Ok(d) => d,
+                    Err(e) if gone(&e) => break,
+                    Err(e) => return Err(e),
+                },
+            };
+            if !seen.insert(here.clone()) {
+                break;
+            }
+            out.push(here.clone());
+            let meta = match fs::symlink_metadata(&here) {
+                Ok(m) => m,
+                Err(e) if gone(&e) => break,
+                Err(e) => return Err(e),
+            };
+            if meta.file_type().is_symlink() {
+                let to = fs::read_link(&here)?;
+                p = here.parent().unwrap_or(Path::new("/")).join(to);
+                continue;
+            }
+            if meta.is_dir() {
+                for e in fs::read_dir(&here)? {
+                    todo.push(e?.path());
+                }
+            }
+            break;
+        }
+    }
+    Ok(out)
 }
 
 /// The build-target exception (ADR 0001), for a path `real` (canonical
