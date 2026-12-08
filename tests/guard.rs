@@ -286,6 +286,33 @@ fn config_can_only_narrow() {
     assert_case(&denied, &pip_file, Want::Accept);
 }
 
+/// #32: a config root below a `.git` must not hide that `.git`. The smallest
+/// input `narrowing_never_widens` found.
+#[test]
+fn narrowing_below_a_git_still_sees_it() {
+    let f = fixture();
+    let h = &f.home;
+    let leaf = h.join("Library/Caches/pip/.git/target/target");
+    fs::create_dir_all(&leaf).unwrap();
+    assert_case(&f.guard, &leaf, Want::Git);
+    let narrowed = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join("Library/Caches/pip/.git/target")]), &[]);
+    assert_case(&narrowed, &leaf, Want::Git);
+
+    // A sibling `.git` between the config root and the built-in root.
+    fs::create_dir_all(h.join(".cache/uv/a/.git")).unwrap();
+    let file = h.join(".cache/uv/a/b/f");
+    touch(&file);
+    assert_case(&f.guard, &file, Want::Git);
+    let narrowed = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join(".cache/uv/a/b")]), &[]);
+    assert_case(&narrowed, &file, Want::Git);
+}
+
 #[test]
 fn remove_never_follows_symlinks_and_counts_allocated_bytes() {
     let f = fixture();

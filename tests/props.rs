@@ -397,7 +397,6 @@ fn removal_spares_kept_files(t: Tree) -> TestResult {
 /// accepts, the built-in one accepts as the same path, and it is under no `extra_deny` entry;
 /// its roots all lie inside built-in ones.
 #[ephyra::test(config = slow(150), gen = narrowings())]
-#[ignore = "bug #32"]
 fn narrowing_never_widens(t: Tree, n: Narrow) -> TestResult {
     let w = tree::build(&t);
     let wide = builtin(&w);
