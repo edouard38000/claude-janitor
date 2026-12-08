@@ -311,6 +311,14 @@ fn narrowing_below_a_git_still_sees_it() {
         .clone()
         .narrowed(Some(&[h.join(".cache/uv/a/b")]), &[]);
     assert_case(&narrowed, &file, Want::Git);
+
+    // Narrowing twice still walks up to the built-in root.
+    let twice = f
+        .guard
+        .clone()
+        .narrowed(Some(&[h.join(".cache/uv/a")]), &[])
+        .narrowed(Some(&[h.join(".cache/uv/a/b")]), &[]);
+    assert_case(&twice, &file, Want::Git);
 }
 
 #[test]
