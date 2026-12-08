@@ -270,6 +270,37 @@ fn guard_accepts_only_what_the_rules_allow(t: Tree) -> TestResult {
     TestResult::Pass
 }
 
+/// A path that leaves its root through a symlink into another allowlisted root is refused as
+/// `SymlinkEscape` (README "The Guard", #35), unless it is denylisted as written. Its trees
+/// swap roots for symlinks into other roots and link dirs from one root into another.
+#[ephyra::test(config = slow(150), gen = trees())]
+fn a_path_into_another_root_is_an_escape(t: Tree) -> TestResult {
+    let w = tree::build(&t);
+    let guard = builtin(&w);
+    let mut crossings = 0;
+    for p in &w.probes {
+        if p.components().any(|c| c == std::path::Component::ParentDir) {
+            continue;
+        }
+        if w.crosses_roots(p) != Some(true) {
+            continue;
+        }
+        crossings += 1;
+        match guard.check(p) {
+            Err(Refusal::SymlinkEscape(_)) => {}
+            Err(Refusal::Denylisted(_)) if w.lexically_denied(p) => {}
+            got => {
+                return TestResult::fail(format!(
+                    "{} leaves its root into another, got {got:?}",
+                    p.display()
+                ))
+            }
+        }
+    }
+    cover(crossings > 0, "a path into another root");
+    TestResult::Pass
+}
+
 /// The oracle and the generated trees do what the properties need: on a fixed tree, the Guard
 /// accepts a cache file and an ignored `target/`, and refuses what the README refuses
 /// (Ephyra's `cover` only reports, so this is what fails if accepts stop happening).

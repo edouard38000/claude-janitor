@@ -657,20 +657,54 @@ impl World {
     /// itself is dropped as a root (say it resolves to an ancestor of the home dir) and the path
     /// is reached through another root. That rule is stricter: only an ignored `target/`.
     fn roots(&self) -> (Vec<PathBuf>, Vec<PathBuf>) {
-        let mut all = Vec::new();
-        for r in HOME_ALLOW_ROOTS {
-            all.extend(self.usable(self.home_given.join(r)));
-        }
+        let all = self.root_forms().into_iter().flatten().collect();
+        let mut code = forms(self.home_given.join(TARGET_ROOT));
+        code.push(self.home.join(TARGET_ROOT));
+        (all, code)
+    }
+
+    /// The forms of each usable allowlisted root, one list per root.
+    fn root_forms(&self) -> Vec<Vec<PathBuf>> {
+        let mut out: Vec<Vec<PathBuf>> = HOME_ALLOW_ROOTS
+            .iter()
+            .map(|r| self.usable(self.home_given.join(r)))
+            .collect();
         // The scratch root must be a real directory (owned by the user: tempdirs are ours).
         let scratch = self.scratch_root();
         if fs::symlink_metadata(&scratch).is_ok_and(|m| m.is_dir()) {
-            all.extend(self.usable(scratch));
+            out.push(self.usable(scratch));
         }
-        let code = self.home_given.join(TARGET_ROOT);
-        all.extend(self.usable(code.clone()));
-        let mut code = forms(code);
-        code.push(self.home.join(TARGET_ROOT));
-        (all, code)
+        out.push(self.usable(self.home_given.join(TARGET_ROOT)));
+        out.retain(|f| !f.is_empty());
+        out
+    }
+
+    /// The root `p` lies in: the deepest form of a usable root that `p` starts with.
+    fn root_holding(&self, p: &Path) -> Option<PathBuf> {
+        self.root_forms()
+            .into_iter()
+            .flatten()
+            .filter(|f| p.starts_with(f))
+            .max_by_key(|f| f.components().count())
+    }
+
+    /// Whether `p` (no `..`) leaves its allowlisted root through a symlink into another root:
+    /// as written it lies strictly inside a root, and resolved (parents canonicalised, the last
+    /// name kept) it lies in a root but not inside the dir its own root resolves to. `None`
+    /// when `p` doesn't resolve.
+    pub fn crosses_roots(&self, p: &Path) -> Option<bool> {
+        let real = canonical(p.parent()?)?.join(p.file_name()?);
+        fs::symlink_metadata(&real).ok()?;
+        let Some(own) = self.root_holding(p).filter(|r| r != p) else {
+            return Some(false);
+        };
+        let own = canonical(&own)?;
+        Some(self.root_holding(&real).is_some() && !real.starts_with(own))
+    }
+
+    /// Whether `p` lies, as written, under a denylisted dir or kept file.
+    pub fn lexically_denied(&self, p: &Path) -> bool {
+        self.denied(true).iter().any(|d| p.starts_with(d))
     }
 
     /// Whether the Guard may accept `real`, the path its `check` resolved: `Err` says which

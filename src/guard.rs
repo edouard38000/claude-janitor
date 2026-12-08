@@ -323,6 +323,24 @@ impl Guard {
             }
             return Err(Refusal::OutsideAllowlist);
         };
+        // A path that leaves its root through a symlink into another root is
+        // an escape too (#35): below its root as written, it must stay below
+        // where that root resolves. (The root itself is a leaf, not followed.)
+        // Its built-in root too: a narrowed root symlinked out of its
+        // built-in one must not let a path out with it.
+        let builtin_root = deepest_root(&self.builtin_allow, path);
+        for l in [lexical_root, builtin_root]
+            .into_iter()
+            .flatten()
+            .filter(|l| *l != path)
+        {
+            let l = l
+                .canonicalize()
+                .map_err(|e| Refusal::Unresolvable(format!("root {}: {e}", l.display())))?;
+            if !real.starts_with(&l) {
+                return Err(Refusal::SymlinkEscape(real));
+            }
+        }
         if let Some(d) = self.denied_by(&real) {
             return Err(Refusal::Denylisted(d.to_path_buf()));
         }
