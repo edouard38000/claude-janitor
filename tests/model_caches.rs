@@ -21,7 +21,7 @@ use claude_janitor::in_use::{
 };
 use claude_janitor::model_caches::{AtimeProbe, ModelCaches};
 use claude_janitor::runlog::{ActionRecord, RunLog, RunRecord};
-use claude_janitor::runner::Runner;
+use claude_janitor::runner::{Runner, CAP_REACHED};
 
 const DAY: u64 = 24 * 3600;
 const OLD: &str = "1111111111111111111111111111111111111111";
@@ -655,6 +655,26 @@ fn two_old_revisions_sharing_a_blob_both_go() {
         "{:?}",
         rec.actions
     );
+    assert!(!exists(&repo));
+}
+
+#[test]
+fn two_old_revisions_over_the_cap_together_go_in_two_runs() {
+    let mut w = World::new();
+    w.config.per_run_cap_gb = 0.0002; // 200 kB
+    let repo = w.hub.join("models--org--llama");
+    w.blob(&repo, "a", 100_000, 60, 60);
+    w.blob(&repo, "b", 120_000, 50, 50);
+    w.revision(&repo, OLD, &[("w.bin", "a")], &[], 60);
+    w.revision(&repo, NEW, &[("w.bin", "b")], &["main"], 50);
+    let rec = w.run(false);
+    let outcomes: Vec<&str> = rec.actions.iter().map(|a| a.outcome.as_str()).collect();
+    assert_eq!(outcomes, ["freed", "skipped"]);
+    // The last one takes what the first left of the repo. That fits a whole
+    // cap, so nothing here is too big for good.
+    assert_eq!(rec.stop_reason, CAP_REACHED, "{:?}", rec.actions[1].detail);
+    assert!(exists(&repo.join("blobs/b")));
+    w.run(false);
     assert!(!exists(&repo));
 }
 
