@@ -3,7 +3,7 @@
 //! real caches, the real home dir, or /tmp outside `tempfile` dirs.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -383,16 +383,41 @@ fn an_item_too_big_for_the_rest_of_the_cap_goes_in_the_next_run() {
     let c = w.pip_file("wheels/c/c", 64, 70);
     w.config.per_run_cap_gb = (160 * 1024) as f64 / GB;
     let (rec, _) = w.run(false);
-    assert!(!exists(&a) && !exists(&c), "{:?}", outcomes(&rec));
-    assert!(exists(&b), "a and b together pass the cap");
-    let why = rec.actions[3].detail.as_deref().unwrap();
-    assert!(why.contains("left of this Run's cap"), "{why}");
+    assert!(!exists(&a));
+    // a and b together pass the cap. c would still fit, but it is not its turn.
+    assert!(exists(&b) && exists(&c), "{:?}", outcomes(&rec));
     // The next Run starts with a whole cap: nothing to warn about yet.
     assert_eq!(rec.stop_reason, CAP_REACHED);
     assert!(!floor_unreachable(&rec));
-    let (rec, _) = w.run(false);
+    w.run(false);
     assert!(!exists(&b));
-    assert_eq!(rec.stop_reason, EXHAUSTED);
+}
+
+#[test]
+fn no_later_bucket_goes_before_an_item_that_waits_for_the_next_run() {
+    let w = World::new(gb(10.0));
+    let targets = common::Items("worktree-targets", vec![gb(12.0), gb(10.0)]);
+    let models = common::Items("model-caches", vec![gb(3.5)]);
+    let (rec, _) = w.run_with(vec![Box::new(targets), Box::new(models)], false);
+    // 8 GB of the cap are left. The model would fit, but it costs more to get
+    // back than the `target/` the next Run takes.
+    let freed = BTreeMap::from([("worktree-targets".into(), gb(12.0))]);
+    assert_eq!(rec.freed_by_bucket, freed);
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+}
+
+#[test]
+fn no_command_runs_after_an_item_that_waits_for_the_next_run() {
+    let mut w = World::new(gb(10.0));
+    w.behaviour.insert("uv".into(), Behaviour::Frees(gb(25.0)));
+    let scratch = common::Items("session-scratch", vec![gb(12.0), gb(10.0)]);
+    let caches = PackageCaches::new(&w.pip);
+    let (rec, calls) = w.run_with(vec![Box::new(scratch), Box::new(caches)], false);
+    // What a command frees is known only afterwards: uv would take this Run
+    // to 37 GB.
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(rec.freed_total, gb(12.0));
+    assert_eq!(rec.stop_reason, CAP_REACHED);
 }
 
 #[test]

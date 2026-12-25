@@ -22,7 +22,6 @@ use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use claude_janitor::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
 use claude_janitor::clock::SystemClock;
 use claude_janitor::command::SystemRunner;
 use claude_janitor::config;
@@ -673,36 +672,6 @@ fn parse_etime_reads_what_ps_prints(input: (String, u64)) -> TestResult {
 
 // ---------------------------------------------------------------- the Per-run cap
 
-/// A Bucket of items of these sizes. Applying one frees it without touching any file.
-struct Items(Vec<u64>);
-
-impl Bucket for Items {
-    fn name(&self) -> &'static str {
-        "items"
-    }
-    fn plan(&self, _: &Ctx) -> anyhow::Result<Vec<Action>> {
-        Ok((0..)
-            .zip(&self.0)
-            .map(|(i, size)| Action {
-                bucket: "items".into(),
-                kind: ActionKind::Path(item(i)),
-                estimate: Some(*size),
-                reason: None,
-            })
-            .collect())
-    }
-    fn apply(&self, action: &Action, _: &Ctx) -> Freed {
-        Freed {
-            bytes: action.estimate,
-            outcome: Outcome::Freed,
-        }
-    }
-}
-
-fn item(i: usize) -> PathBuf {
-    format!("/items/{i}").into()
-}
-
 /// 10 GB free, whatever is freed: always below the 60 GB Floor.
 struct LowDisk;
 
@@ -720,11 +689,13 @@ fn cap_and_items(g: &mut Source) -> (u32, Vec<u64>) {
     (g.int(1u32..=20), items)
 }
 
-/// Property 5. A Run never frees more than its cap, leaves nothing behind that still fits under
-/// it, and says that it can't reach the Floor exactly when it should: always when it could free
-/// nothing, never while a later Run could still take an item.
+/// Property 5. A Run passes over the items bigger than its whole cap and takes the others in
+/// order, up to the first that doesn't fit what is left of the cap: that one and all after it wait
+/// for the next Run. So it never frees more than its cap. And it says that it can't reach the
+/// Floor exactly when it should: always when it could free nothing, never while a later Run could
+/// still take an item.
 #[ephyra::test(config = props(300), gen = cap_and_items)]
-fn a_run_frees_all_that_fits_its_cap(input: (u32, Vec<u64>)) -> TestResult {
+fn a_run_takes_items_in_order_up_to_its_cap(input: (u32, Vec<u64>)) -> TestResult {
     let (cap_gb, sizes) = input;
     let tmp = tempfile::tempdir().unwrap();
     let config = config::Config {
@@ -738,39 +709,45 @@ fn a_run_frees_all_that_fits_its_cap(input: (u32, Vec<u64>)) -> TestResult {
         guard: &Guard::builtin(tmp.path(), tmp.path(), tree::uid()),
         commands: &SystemRunner,
         in_use: &common::quiet_in_use(tmp.path().join("no-sessions")),
-        buckets: vec![Box::new(Items(sizes.clone()))],
+        buckets: vec![Box::new(common::Items("items", sizes.clone()))],
         log: &RunLog::new(tmp.path().join("runs.jsonl")),
         lock_path: tmp.path().join("run.lock"),
     }
     .run(false)
     .unwrap();
 
-    let freed: BTreeSet<&PathBuf> = rec
+    let cap = config.cap_bytes();
+    let freed: Vec<u64> = rec
         .actions
         .iter()
         .filter(|a| a.outcome == "freed")
-        .filter_map(|a| a.path.as_ref())
+        .map(|a| a.bytes)
         .collect();
-    let left: Vec<u64> = (0..)
-        .zip(&sizes)
-        .filter(|(i, _)| !freed.contains(&item(*i)))
-        .map(|(_, size)| *size)
+    // What some Run can take, then how much of it, from the front, fits this Run's cap.
+    let takeable: Vec<u64> = sizes.iter().copied().filter(|s| *s <= cap).collect();
+    let mut total = 0;
+    let want: Vec<u64> = takeable
+        .iter()
+        .copied()
+        .take_while(|s| {
+            total += s;
+            total <= cap
+        })
         .collect();
-    let cap = config.cap_bytes();
+    let waiting = &takeable[want.len()..];
     let warns = floor_unreachable(&rec);
-    cover(left.iter().any(|s| *s > cap), "an item bigger than the cap");
-    cover(!left.is_empty() && !warns, "an item left for the next Run");
+    cover(takeable.len() < sizes.len(), "an item bigger than the cap");
+    cover(!waiting.is_empty(), "an item left for the next Run");
     if rec.freed_total > cap {
         return TestResult::fail(format!("freed {} with a cap of {cap}", rec.freed_total));
     }
-    if let Some(s) = left.iter().find(|s| **s <= cap - rec.freed_total) {
+    if freed != want {
         return TestResult::fail(format!(
-            "left {s} behind after {} of {cap}",
-            rec.freed_total
+            "freed {freed:?}, not {want:?}, with a cap of {cap}"
         ));
     }
-    if warns && left.iter().any(|s| *s <= cap) {
-        return TestResult::fail(format!("warns with {left:?} left and a cap of {cap}"));
+    if warns && !waiting.is_empty() {
+        return TestResult::fail(format!("warns with {waiting:?} left and a cap of {cap}"));
     }
     if rec.freed_total == 0 && !warns {
         return TestResult::fail(format!("freed nothing and says only {}", rec.stop_reason));

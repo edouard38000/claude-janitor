@@ -11,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 mod common;
 
+use claude_janitor::bucket::Bucket;
 use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
@@ -138,8 +139,12 @@ impl World {
         }
     }
 
-    /// One real Run at `free` bytes free and time `at`.
+    /// One real Run at `free` bytes free and time `at`, with nothing to clean.
     fn run(&self, free: u64, at: SystemTime) -> RunRecord {
+        self.run_with(vec![], free, at)
+    }
+
+    fn run_with(&self, buckets: Vec<Box<dyn Bucket>>, free: u64, at: SystemTime) -> RunRecord {
         let guard = Guard::builtin(&self.home, &self.home.join("no-scratch"), 501);
         let in_use = common::quiet_in_use(self.home.join("no-scratch"));
         let runner = Runner {
@@ -149,7 +154,7 @@ impl World {
             guard: &guard,
             commands: &NoCommands,
             in_use: &in_use,
-            buckets: vec![],
+            buckets,
             log: &self.log,
             lock_path: self.home.join("Library/Logs/claude-janitor/run.lock"),
         };
@@ -291,6 +296,21 @@ fn report_prints_the_last_list() {
     let notes = text.find("~/code/notes").unwrap();
     assert!(vm < notes, "{text}");
     assert!(!text.contains("no notification"), "{text}");
+}
+
+#[test]
+fn an_item_bigger_than_the_cap_is_named_in_the_notice_and_in_the_report() {
+    let w = World::new();
+    let targets = common::Items("worktree-targets", vec![30 * GB as u64]);
+    let rec = w.run_with(vec![Box::new(targets)], LOW, at(NOON));
+    let notifier = FakeNotifier::default();
+    let notice = w.hook(&rec, &PduScan, &notifier, at(NOON)).unwrap();
+    let item = "/worktree-targets/0: 30.0 GB is bigger than the whole 20.0 GB cap";
+    let shown = notifier.shown.borrow();
+    let msg = &shown[0];
+    assert!(msg.contains(item) && !msg.contains("nothing left"), "{msg}");
+    let text = format_unreachable(&notice, &w.home);
+    assert!(text.contains(item), "{text}");
 }
 
 #[test]

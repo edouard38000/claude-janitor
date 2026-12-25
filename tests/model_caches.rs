@@ -21,7 +21,7 @@ use claude_janitor::in_use::{
 };
 use claude_janitor::model_caches::{AtimeProbe, ModelCaches};
 use claude_janitor::runlog::{ActionRecord, RunLog, RunRecord};
-use claude_janitor::runner::{Runner, CAP_REACHED};
+use claude_janitor::runner::{Runner, CAP_REACHED, ONLY_OVERSIZED};
 
 const DAY: u64 = 24 * 3600;
 const OLD: &str = "1111111111111111111111111111111111111111";
@@ -533,6 +533,28 @@ fn a_revision_going_from_a_kept_repo_frees_only_its_own_store_blobs() {
 }
 
 #[test]
+fn a_model_whose_store_file_is_bigger_than_the_cap_keeps_its_links() {
+    let mut w = World::new();
+    w.config.per_run_cap_gb = 0.0001; // 100 kB
+    let file = w.store_blob(H1, 150_000, 60);
+    let repo = w.store_repo("models--org--a", H1, 60);
+    let old = repo.join("snapshots").join(OLD);
+    let rec = w.run(false);
+    // No Run can take the file, so without its links the model would be lost
+    // and nothing freed.
+    assert!(exists(&file) && exists(&old), "{:?}", rec.actions);
+    assert_eq!(rec.freed_total, 0);
+    assert_eq!(rec.stop_reason, ONLY_OVERSIZED);
+
+    // Once a newer revision links to the file too, the old one can go.
+    let new = repo.join("snapshots").join(NEW);
+    w.revision(&repo, NEW, &[("w.bin", "link")], &["main"], 1);
+    w.run(false);
+    assert!(!exists(&old));
+    assert_eq!(fs::read(new.join("w.bin")).unwrap().len(), 150_000);
+}
+
+#[test]
 fn a_link_inside_the_store_or_a_hard_link_keeps_a_store_blob() {
     let w = World::new();
     let aliased = w.store_blob(H1, 30_000, 60);
@@ -669,10 +691,10 @@ fn two_old_revisions_over_the_cap_together_go_in_two_runs() {
     w.revision(&repo, NEW, &[("w.bin", "b")], &["main"], 50);
     let rec = w.run(false);
     let outcomes: Vec<&str> = rec.actions.iter().map(|a| a.outcome.as_str()).collect();
-    assert_eq!(outcomes, ["freed", "skipped"]);
     // The last one takes what the first left of the repo. That fits a whole
-    // cap, so nothing here is too big for good.
-    assert_eq!(rec.stop_reason, CAP_REACHED, "{:?}", rec.actions[1].detail);
+    // cap, so it is not too big for good: it waits for the next Run.
+    assert_eq!(outcomes, ["freed"]);
+    assert_eq!(rec.stop_reason, CAP_REACHED);
     assert!(exists(&repo.join("blobs/b")));
     w.run(false);
     assert!(!exists(&repo));
