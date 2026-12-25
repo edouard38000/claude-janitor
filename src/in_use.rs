@@ -3,10 +3,12 @@
 //! A path is **Idle** only if all of these hold:
 //!
 //! 1. no live Claude session works inside it, or holds it: a session is live
-//!    when its uuid appears in a running process's full argv (`ps`); the path
-//!    is in use if it overlaps that session's scratch folder
-//!    (`<sessions root>/<project-slug>/<uuid>`) or the folder the session works
-//!    in (decoded from the project slug, conservatively);
+//!    when its uuid appears in a running process's full argv (`ps`), or in the
+//!    file Claude Code keeps for that process; the path is in use if it
+//!    overlaps one of that session's scratch folders
+//!    (`<sessions root>/<project-slug>/<uuid>`, `<sessions root>/s/<number>`)
+//!    or the folder the session works in (decoded from the project slug,
+//!    conservatively);
 //! 2. no process's cwd is inside it (sysinfo);
 //! 3. no cargo-queue slot holder or waiter builds inside it, or in a folder
 //!    that contains it (its cwd, `--manifest-path`, `--target-dir`, `-C`);
@@ -27,12 +29,15 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::command::{CommandRunner, CommandSpec, SystemRunner};
 
 /// The running processes' full command lines.
 pub trait ProcessTable {
-    /// One string per process: its full argv as `ps` shows it. An error means
-    /// no path can be shown Idle, so nothing is deleted.
+    /// One string per process: its full argv as `ps` shows it, with what else
+    /// names the session it runs. An error means no path can be shown Idle, so
+    /// nothing is deleted.
     fn command_lines(&self) -> io::Result<Vec<String>>;
 }
 
@@ -73,7 +78,13 @@ pub trait CargoQueue {
 }
 
 /// `ps -axww -o pid=,command=` (macOS `/bin/ps`): every process, full argv.
-pub struct PsTable;
+/// The Claude app starts sessions with `--args-from-env`, so their argv no
+/// longer holds the uuid: the file Claude Code keeps for each running process,
+/// `<sessions>/<pid>.json`, is added to that process's line.
+pub struct PsTable {
+    /// `~/.claude/sessions` in production.
+    pub sessions: PathBuf,
+}
 
 impl ProcessTable for PsTable {
     fn command_lines(&self) -> io::Result<Vec<String>> {
@@ -95,8 +106,22 @@ impl ProcessTable for PsTable {
             // ps always lists at least itself.
             return Err(io::Error::other("ps listed no processes"));
         }
-        Ok(lines)
+        with_sessions(lines, &self.sessions)
     }
+}
+
+/// Each `<pid> <argv>` line with the text of `<sessions>/<pid>.json` after it,
+/// if there is one.
+fn with_sessions(mut lines: Vec<String>, sessions: &Path) -> io::Result<Vec<String>> {
+    for line in &mut lines {
+        let pid = line.split_whitespace().next().unwrap_or_default();
+        match fs::read_to_string(sessions.join(format!("{pid}.json"))) {
+            Ok(session) => *line = format!("{line} {session}"),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(lines)
 }
 
 /// `lsof -nP +D <dir>` (macOS `/usr/sbin/lsof`), or `lsof -nP -- <file>` for
@@ -346,6 +371,20 @@ pub fn is_uuid(name: &str) -> bool {
         })
 }
 
+/// The name of a session's numbered scratch folder, `<sessions root>/s/<number>`
+/// (Claude Code since 2026-12-04): the first 8 bytes of the SHA-256 of its uuid,
+/// modulo 10^12, as 12 digits. Read off real folders, not documented.
+pub fn session_number(uuid: &str) -> String {
+    let hash = Sha256::digest(uuid.as_bytes());
+    let head = hash[..8].iter().fold(0u64, |n, b| n << 8 | u64::from(*b));
+    format!("{:012}", head % 1_000_000_000_000)
+}
+
+/// 12 digits, as [`session_number`] makes them.
+pub fn is_session_number(name: &str) -> bool {
+    name.len() == 12 && name.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Every uuid (lowercase) appearing anywhere in the command lines.
 /// `pub` only so the property tests (`tests/props.rs`, #31) can reach it.
 #[doc(hidden)]
@@ -421,6 +460,8 @@ pub struct InUseCheck<'a> {
 pub struct InUseScan<'a> {
     open_files: &'a dyn OpenFiles,
     live_uuids: BTreeSet<String>,
+    /// The [`session_number`] of each live uuid.
+    pub(crate) live_numbers: BTreeSet<String>,
     sessions: Result<Vec<LiveSession>, String>,
     processes: Result<Vec<Proc>, String>,
     workers: Result<Vec<QueueWorker>, String>,
@@ -445,6 +486,7 @@ impl InUseCheck<'_> {
         };
         Ok(InUseScan {
             open_files: self.open_files,
+            live_numbers: live_uuids.iter().map(|u| session_number(u)).collect(),
             live_uuids,
             sessions,
             processes: processes.map_err(|e| format!("could not list process cwds: {e}")),
@@ -509,7 +551,7 @@ impl InUseScan<'_> {
         let in_live_folder = forms.iter().any(|p| {
             p.components().any(|c| {
                 let name = c.as_os_str().to_string_lossy().to_ascii_lowercase();
-                is_uuid(&name) && self.live_uuids.contains(&name)
+                self.live_uuids.contains(&name) || self.live_numbers.contains(&name)
             })
         });
         if in_live_folder {
@@ -608,6 +650,40 @@ mod tests {
                 "1ae693be-3e8f-4fdf-8a2e-9718535bd949"
             ])
         );
+    }
+
+    #[test]
+    fn a_session_file_names_the_session_of_a_running_process_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let live = "0f00d5e8-3e2b-4dc9-b1f5-faaa910d747b";
+        let write = |pid: &str, text: &str| {
+            fs::write(dir.path().join(format!("{pid}.json")), text).unwrap();
+        };
+        write("42", &format!("{{\"pid\":42,\"sessionId\":\"{live}\"}}"));
+        write(
+            "43",
+            "{\"sessionId\":\"1ae693be-3e8f-4fdf-8a2e-9718535bd949\"}",
+        );
+        let ps = s(&["    1 /sbin/launchd", "   42 claude --args-from-env"]);
+        let lines = with_sessions(ps.clone(), dir.path()).unwrap();
+        assert_eq!(uuids_in(&lines).into_iter().collect::<Vec<_>>(), s(&[live]));
+        assert_eq!(
+            with_sessions(ps.clone(), &dir.path().join("none")).unwrap(),
+            ps
+        );
+        // A session file that can't be read: nobody knows what is live.
+        fs::create_dir(dir.path().join("1.json")).unwrap();
+        assert!(with_sessions(ps, dir.path()).is_err());
+    }
+
+    #[test]
+    fn session_numbers_are_the_ones_claude_code_gives() {
+        assert_eq!(
+            session_number("0f00d5e8-3e2b-4dc9-b1f5-faaa910d747b"),
+            "846151711188"
+        );
+        assert!(!is_session_number("84615171118"));
+        assert!(!is_session_number("84615171118x"));
     }
 
     #[test]

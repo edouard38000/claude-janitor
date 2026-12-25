@@ -29,7 +29,9 @@ use claude_janitor::command::SystemRunner;
 use claude_janitor::config;
 use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::{Guard, Refusal};
-use claude_janitor::in_use::{is_uuid, overlaps, parse_who, slug_within, uuids_in, Who};
+use claude_janitor::in_use::{
+    is_session_number, is_uuid, overlaps, parse_who, session_number, slug_within, uuids_in, Who,
+};
 use claude_janitor::launchd::{path_in, plist, AgentPaths};
 use claude_janitor::package_caches::parse_etime;
 use claude_janitor::runlog::RunLog;
@@ -621,6 +623,12 @@ fn uuids_in_finds_every_uuid(input: (Vec<String>, Vec<String>)) -> TestResult {
     }
     classify(uuids.is_empty(), "no uuid");
     TestResult::Pass
+}
+
+/// `session_number` always makes a name the Session scratch Bucket knows as one.
+#[ephyra::test(config = props(1000), gen = text::uuid)]
+fn session_numbers_are_recognised(uuid: String) -> bool {
+    is_session_number(&session_number(&uuid))
 }
 
 // ---------------------------------------------------------------- the LaunchAgent's plist
