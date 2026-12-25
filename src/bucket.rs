@@ -2,8 +2,9 @@
 //!
 //! A Bucket plans [`Action`]s, oldest and safest first, and applies them one
 //! at a time. Path actions must go through the Guard
-//! ([`crate::guard::Guard::remove`]); command actions (uv prune, npm verify)
-//! are measured by the Runner from the free-space delta.
+//! ([`crate::guard::Guard::remove`]); a command action the Bucket can't
+//! measure itself (uv prune) is measured by the Runner from the free-space
+//! delta.
 
 use std::path::PathBuf;
 use std::time::SystemTime;
@@ -44,6 +45,8 @@ pub struct Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Freed,
+    /// Freed by going past another program's lock: how, and whose.
+    Forced(String),
     Skipped(String),
     Failed(String),
     Refused(String),
@@ -52,7 +55,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(&self) -> &'static str {
         match self {
-            Outcome::Freed => "freed",
+            Outcome::Freed | Outcome::Forced(_) => "freed",
             Outcome::Skipped(_) => "skipped",
             Outcome::Failed(_) => "failed",
             Outcome::Refused(_) => "refused",
@@ -62,7 +65,9 @@ impl Outcome {
     pub fn detail(&self) -> Option<String> {
         match self {
             Outcome::Freed => None,
-            Outcome::Skipped(d) | Outcome::Failed(d) | Outcome::Refused(d) => Some(d.clone()),
+            Outcome::Forced(d) | Outcome::Skipped(d) | Outcome::Failed(d) | Outcome::Refused(d) => {
+                Some(d.clone())
+            }
         }
     }
 }
@@ -70,8 +75,8 @@ impl Outcome {
 /// The result of applying one action.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Freed {
-    /// Bytes on disk removed by a path action (`None` for commands, which the
-    /// Runner measures by free-space delta).
+    /// Bytes on disk removed. `None` for a command the Bucket can't measure:
+    /// the Runner then takes the free-space delta, or 0 if it was skipped.
     pub bytes: Option<u64>,
     pub outcome: Outcome,
 }

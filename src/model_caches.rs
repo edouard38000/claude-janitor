@@ -22,7 +22,8 @@
 //! with <repo>/snapshots/<rev>`), or because nothing links to it already and
 //! it is past the age (`orphan, not read for N d`). Links are counted again
 //! with a fresh walk of the hub right before each deletion, and a store blob
-//! whose blob, `.lock` or `.refs` is in use stays whole.
+//! whose blob, `.lock` or `.refs` is in use stays whole. One bigger than the
+//! whole Per-run cap stays too, and so does the revision with its last links.
 //!
 //! **torch hub** (`~/.cache/torch/hub/checkpoints`): each regular file is a
 //! checkpoint, deleted on its own.
@@ -51,8 +52,10 @@ use anyhow::Context;
 
 use crate::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
 use crate::config::MODEL_CACHES;
-use crate::guard::RemoveError;
+use crate::guard::{allocated, RemoveError};
 use crate::in_use::InUseScan;
+use crate::report::gb;
+use crate::runner::OVER_CAP;
 
 const DAY: u64 = 24 * 3600;
 /// Hugging Face hub repo folder prefixes.
@@ -406,6 +409,8 @@ impl ModelCaches {
                 .iter()
                 .partition(|r| r.last_read < cutoff && revision_in_use(r, &repo, scan).is_none());
             going.sort_by(|a, b| (a.last_read, &a.rev).cmp(&(b.last_read, &b.rev)));
+            // What the ones planned before this one take.
+            let mut gone = 0u64;
             // Blobs a later deletion still needs: kept revisions, and the
             // ones planned after this one.
             for (i, r) in going.iter().enumerate() {
@@ -415,11 +420,13 @@ impl ModelCaches {
                     .flat_map(|o| &o.blobs)
                     .collect();
                 if kept.is_empty() && i + 1 == going.len() {
-                    // The repo's last revision takes the whole repo folder.
+                    // The repo's last revision takes the whole repo folder,
+                    // or what is left of it by then.
+                    let whole = ctx.guard.size_on_disk(&repo).ok();
                     out.push(Candidate {
                         key: (r.last_read, r.dir.clone(), 0),
                         path: r.dir.clone(),
-                        estimate: ctx.guard.size_on_disk(&repo).ok(),
+                        estimate: whole.map(|w| w.saturating_sub(gone)),
                         reason: self.reason(ctx, r.last_read, how),
                         drops: vec![repo.clone()],
                     });
@@ -436,6 +443,7 @@ impl ModelCaches {
                         _ => None,
                     };
                 }
+                gone += estimate.unwrap_or(0);
                 out.push(Candidate {
                     key: (r.last_read, r.dir.clone(), 0),
                     path: r.dir.clone(),
@@ -673,6 +681,15 @@ impl ModelCaches {
             return skipped(why);
         }
         let others: Vec<&Revision> = revs.iter().filter(|r| r.rev != rev).collect();
+        let shared: BTreeSet<&PathBuf> = others.iter().flat_map(|o| &o.blobs).collect();
+        // No Run can take a store blob bigger than the whole cap. Without its
+        // last links the model would be lost and nothing freed.
+        let cap = ctx.config.cap_bytes();
+        let own = this.targets.iter().filter(|t| !shared.contains(t));
+        let biggest = own.flat_map(fs::metadata).map(|m| allocated(&m)).max();
+        if let Some(size) = biggest.filter(|size| *size > cap) {
+            return skipped(format!("its {} file {OVER_CAP} {} cap", gb(size), gb(cap)));
+        }
         if others.is_empty() {
             // The repo's last revision: the whole repo folder goes, unless
             // anything in it is in use (a download writes
@@ -682,7 +699,6 @@ impl ModelCaches {
             }
             return remove_all(ctx, &[repo.to_path_buf()]);
         }
-        let shared: BTreeSet<&PathBuf> = others.iter().flat_map(|o| &o.blobs).collect();
         let mut paths = vec![this.dir.clone()];
         paths.extend(
             this.blobs

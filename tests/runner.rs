@@ -3,7 +3,7 @@
 //! real caches, the real home dir, or /tmp outside `tempfile` dirs.
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -17,15 +17,20 @@ use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{allocated, Guard};
 use claude_janitor::lock::RunLock;
+use claude_janitor::notify::message_for;
 use claude_janitor::package_caches::PackageCaches;
 use claude_janitor::report::format_report;
 use claude_janitor::runlog::{RunLog, RunRecord, STATUS_COMPLETED, STATUS_OVERLAPPING};
-use claude_janitor::runner::{Runner, ABOVE_FLOOR, CAP_REACHED, EXHAUSTED, FLOOR_REACHED};
+use claude_janitor::runner::{
+    floor_unreachable, Runner, ABOVE_FLOOR, CAP_REACHED, EXHAUSTED, FLOOR_REACHED,
+};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 3600;
+/// The commands of a Run that gets past the package caches.
+const UV_THEN_NPM: [&str; 3] = ["uv cache prune", "npm config get cache", "npm cache verify"];
 
 /// Free space shared between the fake probe and the fake commands.
 #[derive(Clone, Default)]
@@ -51,15 +56,24 @@ impl DiskProbe for FakeProbe {
 enum Behaviour {
     Frees(u64),
     Exits(i32, &'static str),
-    InUse,
+    /// Finds its cache in use, while another program frees this much.
+    InUse(u64),
     NotFound,
     /// Killed at its timeout after freeing this much.
     TimesOutAfterFreeing(u64),
+    /// Removes a file, while another program frees this much.
+    Removes {
+        file: PathBuf,
+        others_free: u64,
+        killed: bool,
+    },
 }
 
 struct FakeCommands {
     disk: Disk,
     behaviour: HashMap<String, Behaviour>,
+    /// What `npm config get cache` prints; `None` makes it fail.
+    npm_cache: Option<PathBuf>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -71,6 +85,18 @@ impl CommandRunner for FakeCommands {
             status: Some(0),
             ..Default::default()
         };
+        if spec.args == ["config", "get", "cache"] {
+            return Ok(match &self.npm_cache {
+                Some(dir) => CmdOutput {
+                    stdout: format!("{}\n", dir.display()),
+                    ..ok
+                },
+                None => CmdOutput {
+                    status: Some(1),
+                    ..ok
+                },
+            });
+        }
         match self
             .behaviour
             .get(&spec.program)
@@ -86,18 +112,34 @@ impl CommandRunner for FakeCommands {
                 stderr: err.into(),
                 ..Default::default()
             }),
-            Behaviour::InUse => Ok(CmdOutput {
-                status: None,
-                stderr: "Cache is currently in-use, waiting for other uv processes to finish or use `--force` to override".into(),
-                aborted_on: Some("in-use".into()),
-                ..Default::default()
-            }),
+            Behaviour::InUse(others_free) => {
+                self.disk.0.set(self.disk.0.get() + others_free);
+                Ok(CmdOutput {
+                    status: None,
+                    stderr: "Cache is currently in-use, waiting for other uv processes to finish or use `--force` to override".into(),
+                    aborted_on: Some("in-use".into()),
+                    ..Default::default()
+                })
+            }
             Behaviour::NotFound => Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
             Behaviour::TimesOutAfterFreeing(n) => {
                 self.disk.0.set(self.disk.0.get() + n);
                 Ok(CmdOutput {
                     status: None,
                     timed_out: true,
+                    ..Default::default()
+                })
+            }
+            Behaviour::Removes {
+                file,
+                others_free,
+                killed,
+            } => {
+                fs::remove_file(file)?;
+                self.disk.0.set(self.disk.0.get() + others_free);
+                Ok(CmdOutput {
+                    status: (!killed).then_some(0),
+                    timed_out: killed,
                     ..Default::default()
                 })
             }
@@ -123,6 +165,7 @@ struct World {
     script: Vec<u64>,
     config: Config,
     behaviour: HashMap<String, Behaviour>,
+    npm_cache: Option<PathBuf>,
 }
 
 fn gb(n: f64) -> u64 {
@@ -152,6 +195,7 @@ impl World {
             script: Vec::new(),
             config: Config::default(),
             behaviour: HashMap::new(),
+            npm_cache: None,
         }
     }
 
@@ -182,6 +226,7 @@ impl World {
         let commands = FakeCommands {
             disk: self.disk.clone(),
             behaviour: self.behaviour.clone(),
+            npm_cache: self.npm_cache.clone(),
             calls: RefCell::new(Vec::new()),
         };
         let in_use = common::quiet_in_use(self.home.join("no-sessions"));
@@ -293,7 +338,7 @@ fn path_actions_stop_at_the_cap() {
     // Room for exactly two files.
     w.config.per_run_cap_gb = (2 * size) as f64 / GB;
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(rec.stop_reason, CAP_REACHED);
     assert_eq!(rec.freed_total, 2 * size);
     // Oldest first.
@@ -301,6 +346,78 @@ fn path_actions_stop_at_the_cap() {
     assert!(!exists(&b));
     assert!(exists(&c));
     assert!(exists(&young));
+}
+
+#[test]
+fn an_item_bigger_than_the_cap_holds_up_nothing_and_still_warns() {
+    let mut w = World::new(gb(10.0));
+    let big = w.pip_file("http-v2/a/big", 256, 90);
+    let small = w.pip_file("http-v2/b/small", 64, 80);
+    w.config.per_run_cap_gb = (128 * 1024) as f64 / GB;
+    for (dry_run, small_one) in [(true, "dry-run"), (false, "freed")] {
+        let (rec, _) = w.run(dry_run);
+        assert_eq!(
+            outcomes(&rec)[2..],
+            [
+                ("big".into(), "skipped".into()),
+                ("small".into(), small_one.into())
+            ]
+        );
+        let skipped = &rec.actions[2];
+        assert_eq!(skipped.bytes, 0);
+        let why = skipped.detail.as_deref().unwrap();
+        assert!(why.contains("bigger than the whole"), "{why}");
+        assert_eq!(rec.stop_reason, "only items bigger than the cap left");
+        // No Run can ever take it, so the low-disk warning has to go out.
+        assert_eq!(floor_unreachable(&rec), !dry_run);
+    }
+    assert!(exists(&big));
+    assert!(!exists(&small));
+}
+
+#[test]
+fn an_item_too_big_for_the_rest_of_the_cap_goes_in_the_next_run() {
+    let mut w = World::new(gb(10.0));
+    let a = w.pip_file("http-v2/a/a", 64, 90);
+    let b = w.pip_file("http-v2/b/b", 128, 80);
+    let c = w.pip_file("wheels/c/c", 64, 70);
+    w.config.per_run_cap_gb = (160 * 1024) as f64 / GB;
+    let (rec, _) = w.run(false);
+    assert!(!exists(&a));
+    // a and b together pass the cap. c would still fit, but it is not its turn.
+    assert!(exists(&b) && exists(&c), "{:?}", outcomes(&rec));
+    // The next Run starts with a whole cap: nothing to warn about yet.
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+    assert!(!floor_unreachable(&rec));
+    w.run(false);
+    assert!(!exists(&b));
+}
+
+#[test]
+fn no_later_bucket_goes_before_an_item_that_waits_for_the_next_run() {
+    let w = World::new(gb(10.0));
+    let targets = common::Items("worktree-targets", vec![gb(12.0), gb(10.0)]);
+    let models = common::Items("model-caches", vec![gb(3.5)]);
+    let (rec, _) = w.run_with(vec![Box::new(targets), Box::new(models)], false);
+    // 8 GB of the cap are left. The model would fit, but it costs more to get
+    // back than the `target/` the next Run takes.
+    let freed = BTreeMap::from([("worktree-targets".into(), gb(12.0))]);
+    assert_eq!(rec.freed_by_bucket, freed);
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+}
+
+#[test]
+fn no_command_runs_after_an_item_that_waits_for_the_next_run() {
+    let mut w = World::new(gb(10.0));
+    w.behaviour.insert("uv".into(), Behaviour::Frees(gb(25.0)));
+    let scratch = common::Items("session-scratch", vec![gb(12.0), gb(10.0)]);
+    let caches = PackageCaches::new(&w.pip);
+    let (rec, calls) = w.run_with(vec![Box::new(scratch), Box::new(caches)], false);
+    // What a command frees is known only afterwards: uv would take this Run
+    // to 37 GB.
+    assert!(calls.is_empty(), "{calls:?}");
+    assert_eq!(rec.freed_total, gb(12.0));
+    assert_eq!(rec.stop_reason, CAP_REACHED);
 }
 
 #[test]
@@ -392,7 +509,7 @@ fn a_failing_command_is_logged_and_the_run_continues() {
     w.behaviour.insert("uv".into(), Behaviour::NotFound);
     let old = w.pip_file("http-v2/a/old", 64, 90);
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(
         outcomes(&rec),
         vec![
@@ -417,11 +534,69 @@ fn a_failing_command_is_logged_and_the_run_continues() {
 #[test]
 fn uv_cache_in_use_is_skipped() {
     let mut w = World::new(gb(10.0));
-    w.behaviour.insert("uv".into(), Behaviour::InUse);
+    // Another program frees 3 GB while uv waits: that is not uv's doing.
+    w.behaviour.insert("uv".into(), Behaviour::InUse(gb(3.0)));
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(rec.actions[0].outcome, "skipped");
     assert_eq!(rec.actions[0].bytes, 0);
+    assert_eq!(rec.actions[0].free_delta, Some(gb(3.0) as i64));
+    assert_eq!(rec.freed_total, 0);
+    assert_eq!(message_for(&rec), None, "nothing was freed to notify about");
+}
+
+/// An npm cache with 256 KiB of garbage and 64 KiB still wanted; returns the
+/// garbage file and its size on disk.
+fn npm_garbage(w: &mut World) -> (PathBuf, u64) {
+    let content = w.home.join(".npm/_cacache/content-v2/sha512/ab");
+    fs::create_dir_all(&content).unwrap();
+    fs::write(content.join("wanted"), vec![9u8; 64 * 1024]).unwrap();
+    let garbage = content.join("garbage");
+    fs::write(&garbage, vec![9u8; 256 * 1024]).unwrap();
+    w.npm_cache = Some(w.home.join(".npm"));
+    let size = allocated(&fs::metadata(&garbage).unwrap());
+    (garbage, size)
+}
+
+#[test]
+fn npm_is_counted_by_what_its_own_folder_lost() {
+    // Killed at its timeout or not, whatever free space did meanwhile.
+    for killed in [false, true] {
+        let mut w = World::new(gb(10.0));
+        let (file, size) = npm_garbage(&mut w);
+        w.behaviour.insert(
+            "npm".into(),
+            Behaviour::Removes {
+                file,
+                others_free: gb(3.0),
+                killed,
+            },
+        );
+        let (rec, _) = w.run(false);
+        let npm = &rec.actions[1];
+        assert_eq!(npm.command.as_deref(), Some("npm cache verify"));
+        assert_eq!(npm.outcome, if killed { "failed" } else { "freed" });
+        assert_eq!(npm.bytes, size);
+        assert_eq!(npm.free_delta, Some(gb(3.0) as i64));
+        assert_eq!(rec.freed_total, size);
+    }
+}
+
+#[test]
+fn a_command_counted_by_free_space_says_so() {
+    let mut w = World::new(gb(10.0));
+    w.behaviour.insert("uv".into(), Behaviour::Frees(gb(2.0)));
+    // npm doesn't say where its cache is, so it can't be measured.
+    w.behaviour.insert("npm".into(), Behaviour::Frees(gb(1.0)));
+    let (rec, _) = w.run(false);
+    for (action, bytes) in rec.actions.iter().zip([gb(2.0), gb(1.0)]) {
+        assert_eq!(action.outcome, "freed");
+        assert_eq!(action.bytes, bytes);
+        assert_eq!(
+            action.detail.as_deref(),
+            Some("counted as the change in free space")
+        );
+    }
 }
 
 #[test]
