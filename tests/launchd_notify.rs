@@ -27,7 +27,7 @@ const GOLDEN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin</string>
+		<string>/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin:/Users/edouard/.local/bin</string>
 		<key>HOME</key>
 		<string>/Users/edouard</string>
 	</dict>
