@@ -406,6 +406,8 @@ impl ModelCaches {
                 .iter()
                 .partition(|r| r.last_read < cutoff && revision_in_use(r, &repo, scan).is_none());
             going.sort_by(|a, b| (a.last_read, &a.rev).cmp(&(b.last_read, &b.rev)));
+            // What the ones planned before this one take.
+            let mut gone = 0u64;
             // Blobs a later deletion still needs: kept revisions, and the
             // ones planned after this one.
             for (i, r) in going.iter().enumerate() {
@@ -415,11 +417,13 @@ impl ModelCaches {
                     .flat_map(|o| &o.blobs)
                     .collect();
                 if kept.is_empty() && i + 1 == going.len() {
-                    // The repo's last revision takes the whole repo folder.
+                    // The repo's last revision takes the whole repo folder,
+                    // or what is left of it by then.
+                    let whole = ctx.guard.size_on_disk(&repo).ok();
                     out.push(Candidate {
                         key: (r.last_read, r.dir.clone(), 0),
                         path: r.dir.clone(),
-                        estimate: ctx.guard.size_on_disk(&repo).ok(),
+                        estimate: whole.map(|w| w.saturating_sub(gone)),
                         reason: self.reason(ctx, r.last_read, how),
                         drops: vec![repo.clone()],
                     });
@@ -436,6 +440,7 @@ impl ModelCaches {
                         _ => None,
                     };
                 }
+                gone += estimate.unwrap_or(0);
                 out.push(Candidate {
                     key: (r.last_read, r.dir.clone(), 0),
                     path: r.dir.clone(),
