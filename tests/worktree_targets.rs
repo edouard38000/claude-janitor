@@ -18,7 +18,7 @@ use claude_janitor::guard::Guard;
 use claude_janitor::in_use::{
     CargoQueue, InUseCheck, OpenFiles, Proc, ProcessTable, Processes, QueueWorker,
 };
-use claude_janitor::runlog::{RunLog, RunRecord};
+use claude_janitor::runlog::{RunLog, RunRecord, STATUS_COMPLETED};
 use claude_janitor::runner::Runner;
 use claude_janitor::worktree_targets::{PrLookup, PrState, WorktreeTargets};
 
@@ -297,11 +297,13 @@ fn a_queued_build_keeps_its_target_and_a_merged_pr_without_one_loses_it() {
         dirs: vec![wt.clone()],
     }]);
     let rec = w.run_with(&FakeProcs::quiet(), &waiting, false);
+    assert_eq!(rec.status, STATUS_COMPLETED);
     assert!(rec.actions.is_empty(), "{:?}", rec.actions);
     assert!(exists(&target.join("debug/deps/app")));
 
     // No waiter: the merged PR's target/ goes, the worktree stays.
     let rec = w.run(false);
+    assert_eq!(rec.status, STATUS_COMPLETED);
     assert_eq!(outcomes(&rec), vec![row("wt-app-12", "freed", "pr merged")]);
     assert!(rec.actions[0].bytes >= 64 * 1024);
     assert!(!exists(&target));

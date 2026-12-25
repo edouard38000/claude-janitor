@@ -31,3 +31,24 @@ impl RunLock {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_dropped_lock_is_free_while_a_copy_of_its_file_is_still_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("run.lock");
+        let lock = RunLock::try_acquire(&path).unwrap().expect("first lock");
+        // What a child process holds between its fork and its exec (#29).
+        let copy = lock._file.try_clone().unwrap();
+        assert!(RunLock::try_acquire(&path).unwrap().is_none());
+        drop(lock);
+        assert!(
+            RunLock::try_acquire(&path).unwrap().is_some(),
+            "the copy kept the lock"
+        );
+        drop(copy);
+    }
+}
