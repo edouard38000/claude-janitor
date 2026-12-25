@@ -27,6 +27,8 @@ use claude_janitor::runner::{Runner, ABOVE_FLOOR, CAP_REACHED, EXHAUSTED, FLOOR_
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 3600;
+/// The commands of a Run that gets past the package caches.
+const UV_THEN_NPM: [&str; 3] = ["uv cache prune", "npm config get cache", "npm cache verify"];
 
 /// Free space shared between the fake probe and the fake commands.
 #[derive(Clone, Default)]
@@ -334,7 +336,7 @@ fn path_actions_stop_at_the_cap() {
     // Room for exactly two files.
     w.config.per_run_cap_gb = (2 * size) as f64 / GB;
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(rec.stop_reason, CAP_REACHED);
     assert_eq!(rec.freed_total, 2 * size);
     // Oldest first.
@@ -433,7 +435,7 @@ fn a_failing_command_is_logged_and_the_run_continues() {
     w.behaviour.insert("uv".into(), Behaviour::NotFound);
     let old = w.pip_file("http-v2/a/old", 64, 90);
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(
         outcomes(&rec),
         vec![
@@ -461,7 +463,7 @@ fn uv_cache_in_use_is_skipped() {
     // Another program frees 3 GB while uv waits: that is not uv's doing.
     w.behaviour.insert("uv".into(), Behaviour::InUse(gb(3.0)));
     let (rec, calls) = w.run(false);
-    assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
+    assert_eq!(calls, UV_THEN_NPM);
     assert_eq!(rec.actions[0].outcome, "skipped");
     assert_eq!(rec.actions[0].bytes, 0);
     assert_eq!(rec.actions[0].free_delta, Some(gb(3.0) as i64));

@@ -44,8 +44,9 @@ pub struct ActionRecord {
     pub command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub path: Option<PathBuf>,
-    /// Bytes counted for this action: size on disk for a path, free-space
-    /// delta for a command, the estimate for a dry-run path.
+    /// Bytes counted for this action: size on disk for a path, what npm's
+    /// cache folder lost for npm, free-space delta for any other command (its
+    /// `detail` says so), the estimate for a dry-run path; 0 when skipped.
     pub bytes: u64,
     /// The measured change in free space around the action (not in dry runs).
     #[serde(skip_serializing_if = "Option::is_none", default)]

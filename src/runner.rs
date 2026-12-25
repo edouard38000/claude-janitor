@@ -15,7 +15,7 @@ use std::time::SystemTime;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Local, SecondsFormat};
 
-use crate::bucket::{ActionKind, Bucket, Ctx};
+use crate::bucket::{ActionKind, Bucket, Ctx, Outcome};
 use crate::clock::Clock;
 use crate::command::CommandRunner;
 use crate::config::Config;
@@ -32,6 +32,10 @@ pub const FLOOR_REACHED: &str = "floor reached";
 pub const CAP_REACHED: &str = "cap reached";
 pub const EXHAUSTED: &str = "nothing left to clean";
 pub const OVERLAPPING: &str = "another Run holds the lock";
+
+/// In an action's `detail` when its bytes are the change in free space around
+/// it: what other programs wrote or deleted meanwhile is in that figure too.
+pub const BY_FREE_SPACE: &str = "counted as the change in free space";
 
 pub struct Runner<'a> {
     pub config: &'a Config,
@@ -205,16 +209,23 @@ impl Runner<'_> {
                     let before = self.probe.free_bytes().unwrap_or(free);
                     let result = bucket.apply(&action, &ctx);
                     let after = self.probe.free_bytes().unwrap_or(before);
-                    let delta = signed_delta(before, after);
-                    ar.bytes = match &action.kind {
-                        // Whatever the outcome: a command killed at its
+                    ar.bytes = match (result.bytes, &action.kind, &result.outcome) {
+                        (Some(bytes), ..) => bytes,
+                        // A skipped command freed nothing, whatever free
+                        // space did meanwhile.
+                        (None, ActionKind::Command(_), Outcome::Skipped(_))
+                        | (None, ActionKind::Path(_), _) => 0,
+                        // Any other outcome counts: a command killed at its
                         // timeout may still have freed a lot.
-                        ActionKind::Command(_) => after.saturating_sub(before),
-                        ActionKind::Path(_) => result.bytes.unwrap_or(0),
+                        (None, ActionKind::Command(_), _) => after.saturating_sub(before),
                     };
-                    ar.free_delta = Some(delta);
+                    ar.free_delta = Some(signed_delta(before, after));
                     ar.outcome = result.outcome.label().into();
                     ar.detail = result.outcome.detail();
+                    if result.bytes.is_none() && ar.bytes > 0 {
+                        let detail = ar.detail.take().map_or(String::new(), |d| d + "; ");
+                        ar.detail = Some(detail + BY_FREE_SPACE);
+                    }
                     free = after;
                 }
                 rec.freed_total = rec.freed_total.saturating_add(ar.bytes);

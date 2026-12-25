@@ -1,6 +1,8 @@
 //! The Package caches Bucket: `uv cache prune` (never `uv cache clean`),
 //! `npm cache verify` (garbage-collects unreferenced content), and pip cache
 //! files older than `pip_max_age_days`, deleted one by one through the Guard.
+//! npm is measured on its own cache folder, before and after; uv's cache is
+//! too big to measure twice, so the Runner takes the change in free space.
 //!
 //! The uv fallback: when `uv cache prune` reports the cache in use, the lock
 //! holders are looked up (`lsof -t` on the cache lock, then `ps`). If every
@@ -299,6 +301,39 @@ fn describe_all(holders: &[Holder]) -> String {
         .join("; ")
 }
 
+/// Run a quick lookup (lsof, ps, npm's config), a minute at most.
+fn look_up(ctx: &Ctx, program: &str, args: &[&str]) -> std::io::Result<CmdOutput> {
+    ctx.commands.run(&CommandSpec {
+        program: program.into(),
+        args: args.iter().map(|a| a.to_string()).collect(),
+        timeout: Duration::from_secs(60),
+        abort_on_stderr: Vec::new(),
+    })
+}
+
+/// The folder `npm cache verify` cleans, as npm itself names it.
+fn npm_cache(ctx: &Ctx) -> Option<PathBuf> {
+    let out = look_up(ctx, &ctx.config.programs.npm, &["config", "get", "cache"]).ok()?;
+    let dir = Path::new(out.stdout.trim());
+    (out.status == Some(0) && dir.is_absolute()).then(|| dir.join("_cacache"))
+}
+
+/// Size on disk of everything below `dir`, never following symlinks. `None`
+/// when any of it can't be read: a partial size would make a wrong difference.
+fn size_below(dir: &Path) -> Option<u64> {
+    let mut total = 0u64;
+    for entry in fs::read_dir(dir).ok()? {
+        let entry = entry.ok()?;
+        // DirEntry::metadata doesn't follow symlinks.
+        let meta = entry.metadata().ok()?;
+        total = total.saturating_add(allocated(&meta));
+        if meta.is_dir() {
+            total = total.saturating_add(size_below(&entry.path())?);
+        }
+    }
+    Some(total)
+}
+
 fn command_outcome(spec: &CommandSpec, result: std::io::Result<CmdOutput>) -> Outcome {
     match result {
         Err(e) => Outcome::Failed(format!("could not start {}: {e}", spec.program)),
@@ -328,16 +363,7 @@ impl PackageCaches {
     /// The processes holding uv's cache lock. `Err` when the lookup failed or
     /// found no live holder: the caller then skips, never forces.
     fn lock_holders(&self, fb: &UvFallback, ctx: &Ctx) -> Result<Vec<Holder>, String> {
-        let timeout = Duration::from_secs(60);
-        let run = |program: &str, args: Vec<String>| {
-            ctx.commands.run(&CommandSpec {
-                program: program.into(),
-                args,
-                timeout,
-                abort_on_stderr: Vec::new(),
-            })
-        };
-        let lsof = run(LSOF, vec!["-t".into(), fb.lock.display().to_string()])
+        let lsof = look_up(ctx, LSOF, &["-t", &fb.lock.display().to_string()])
             .map_err(|e| format!("lsof failed: {e}"))?;
         if lsof.timed_out {
             return Err("lsof timed out".into());
@@ -351,15 +377,8 @@ impl PackageCaches {
             // lsof exits 1 with no output when nothing has the file open.
             return Err(NO_HOLDER.into());
         }
-        let ps = run(
-            PS,
-            vec![
-                "-axww".into(),
-                "-o".into(),
-                "pid=,ppid=,etime=,command=".into(),
-            ],
-        )
-        .map_err(|e| format!("ps failed: {e}"))?;
+        let ps = look_up(ctx, PS, &["-axww", "-o", "pid=,ppid=,etime=,command="])
+            .map_err(|e| format!("ps failed: {e}"))?;
         if ps.status != Some(0) {
             return Err(format!("ps failed: {}", tail(&ps.stderr)));
         }
@@ -382,10 +401,18 @@ impl PackageCaches {
         let holders = self.lock_holders(fb, ctx);
         if holders.as_ref().err().map(String::as_str) == Some(NO_HOLDER) {
             // The holder has just let go: try the plain prune once more.
-            let outcome = command_outcome(spec, ctx.commands.run(spec));
-            if outcome == Outcome::Freed {
-                self.record_success(fb);
-                return outcome;
+            match command_outcome(spec, ctx.commands.run(spec)) {
+                Outcome::Freed => {
+                    self.record_success(fb);
+                    return Outcome::Freed;
+                }
+                // It ran, and may have freed a lot before it was killed: not
+                // a skip, which counts nothing toward the cap.
+                failed @ Outcome::Failed(_) => {
+                    self.record_skip(fb, ctx, &[]);
+                    return failed;
+                }
+                _ => {}
             }
         }
         if let Ok(hs) = &holders {
@@ -481,6 +508,12 @@ impl Bucket for PackageCaches {
         match &action.kind {
             ActionKind::Command(spec) => {
                 debug_assert!(!spec.args.iter().any(|a| a == "--force" || a == "clean"));
+                // Cheap next to `npm cache verify`, which reads every file.
+                let npm = (spec.program == ctx.config.programs.npm)
+                    .then(|| npm_cache(ctx))
+                    .flatten();
+                let npm_size = || npm.as_deref().and_then(size_below);
+                let before = npm_size();
                 let outcome = command_outcome(spec, ctx.commands.run(spec));
                 let outcome = match (&self.uv_fallback, outcome) {
                     (Some(fb), Outcome::Skipped(_)) if self.is_uv_prune(spec, ctx) => {
@@ -493,7 +526,9 @@ impl Bucket for PackageCaches {
                     (_, o) => o,
                 };
                 Freed {
-                    bytes: None,
+                    bytes: before
+                        .zip(npm_size())
+                        .map(|(before, after)| before.saturating_sub(after)),
                     outcome,
                 }
             }
