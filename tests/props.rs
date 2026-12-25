@@ -1,5 +1,6 @@
 //! Property tests with Ephyra (#31) for the deletion safety core: the Guard (`src/guard.rs`),
-//! the In-use check's parsers (`src/in_use.rs`) and `parse_etime` (`src/package_caches.rs`).
+//! the In-use check's parsers (`src/in_use.rs`), `parse_etime` (`src/package_caches.rs`) and the
+//! Per-run cap (`src/runner.rs`).
 //!
 //! Every Guard property builds a generated home dir in a tempdir ([`tree`]): nothing touches
 //! the real home dir, and every symlink in it points inside the tempdir.
@@ -16,15 +17,24 @@
 //! ignored for a known bug, which fail until it is fixed.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use claude_janitor::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
+use claude_janitor::clock::SystemClock;
+use claude_janitor::command::SystemRunner;
+use claude_janitor::config;
+use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::{Guard, Refusal};
 use claude_janitor::in_use::{is_uuid, overlaps, parse_who, slug_within, uuids_in, Who};
 use claude_janitor::package_caches::parse_etime;
+use claude_janitor::runlog::RunLog;
+use claude_janitor::runner::{floor_unreachable, Runner};
 use ephyra::prelude::*;
 
+mod common;
 #[path = "props/text.rs"]
 mod text;
 #[path = "props/tree.rs"]
@@ -659,4 +669,111 @@ fn parse_etime_reads_what_ps_prints(input: (String, u64)) -> TestResult {
         Some(d) if d == Duration::from_secs(secs) => TestResult::Pass,
         got => TestResult::fail(format!("{s:?} read as {got:?}, not {secs}s")),
     }
+}
+
+// ---------------------------------------------------------------- the Per-run cap
+
+/// A Bucket of items of these sizes. Applying one frees it without touching any file.
+struct Items(Vec<u64>);
+
+impl Bucket for Items {
+    fn name(&self) -> &'static str {
+        "items"
+    }
+    fn plan(&self, _: &Ctx) -> anyhow::Result<Vec<Action>> {
+        Ok((0..)
+            .zip(&self.0)
+            .map(|(i, size)| Action {
+                bucket: "items".into(),
+                kind: ActionKind::Path(item(i)),
+                estimate: Some(*size),
+                reason: None,
+            })
+            .collect())
+    }
+    fn apply(&self, action: &Action, _: &Ctx) -> Freed {
+        Freed {
+            bytes: action.estimate,
+            outcome: Outcome::Freed,
+        }
+    }
+}
+
+fn item(i: usize) -> PathBuf {
+    format!("/items/{i}").into()
+}
+
+/// 10 GB free, whatever is freed: always below the 60 GB Floor.
+struct LowDisk;
+
+impl DiskProbe for LowDisk {
+    fn free_bytes(&self) -> io::Result<u64> {
+        Ok(10_000_000_000)
+    }
+}
+
+/// A cap of whole GBs and items of half GBs: some fill the cap exactly, some are bigger.
+fn cap_and_items(g: &mut Source) -> (u32, Vec<u64>) {
+    let items = (0..g.int(0usize..=8))
+        .map(|_| g.int(1u64..=60) * 500_000_000)
+        .collect();
+    (g.int(1u32..=20), items)
+}
+
+/// Property 5. A Run never frees more than its cap, leaves nothing behind that still fits under
+/// it, and says that it can't reach the Floor exactly when it should: always when it could free
+/// nothing, never while a later Run could still take an item.
+#[ephyra::test(config = props(300), gen = cap_and_items)]
+fn a_run_frees_all_that_fits_its_cap(input: (u32, Vec<u64>)) -> TestResult {
+    let (cap_gb, sizes) = input;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config::Config {
+        per_run_cap_gb: cap_gb.into(),
+        ..Default::default()
+    };
+    let rec = Runner {
+        config: &config,
+        probe: &LowDisk,
+        clock: &SystemClock,
+        guard: &Guard::builtin(tmp.path(), tmp.path(), tree::uid()),
+        commands: &SystemRunner,
+        in_use: &common::quiet_in_use(tmp.path().join("no-sessions")),
+        buckets: vec![Box::new(Items(sizes.clone()))],
+        log: &RunLog::new(tmp.path().join("runs.jsonl")),
+        lock_path: tmp.path().join("run.lock"),
+    }
+    .run(false)
+    .unwrap();
+
+    let freed: BTreeSet<&PathBuf> = rec
+        .actions
+        .iter()
+        .filter(|a| a.outcome == "freed")
+        .filter_map(|a| a.path.as_ref())
+        .collect();
+    let left: Vec<u64> = (0..)
+        .zip(&sizes)
+        .filter(|(i, _)| !freed.contains(&item(*i)))
+        .map(|(_, size)| *size)
+        .collect();
+    let cap = config.cap_bytes();
+    let warns = floor_unreachable(&rec);
+    cover(left.iter().any(|s| *s > cap), "an item bigger than the cap");
+    cover(!left.is_empty() && !warns, "an item left for the next Run");
+    if rec.freed_total > cap {
+        return TestResult::fail(format!("freed {} with a cap of {cap}", rec.freed_total));
+    }
+    if let Some(s) = left.iter().find(|s| **s <= cap - rec.freed_total) {
+        return TestResult::fail(format!(
+            "left {s} behind after {} of {cap}",
+            rec.freed_total
+        ));
+    }
+    if warns && left.iter().any(|s| *s <= cap) {
+        return TestResult::fail(format!("warns with {left:?} left and a cap of {cap}"));
+    }
+    if rec.freed_total == 0 && !warns {
+        return TestResult::fail(format!("freed nothing and says only {}", rec.stop_reason));
+    }
+    TestResult::Pass
 }

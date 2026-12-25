@@ -1,8 +1,9 @@
 //! The Package caches Bucket: `uv cache prune` (never `uv cache clean`),
 //! `npm cache verify` (garbage-collects unreferenced content), and pip cache
 //! files older than `pip_max_age_days`, deleted one by one through the Guard.
-//! npm is measured on its own cache folder, before and after; uv's cache is
-//! too big to measure twice, so the Runner takes the change in free space.
+//! npm is measured on its own cache folder, before and after. uv's cache can
+//! hold hundreds of thousands of files, too many to measure twice, so the
+//! Runner takes the change in free space.
 //!
 //! The uv fallback: when `uv cache prune` reports the cache in use, the lock
 //! holders are looked up (`lsof -t` on the cache lock, then `ps`). If every

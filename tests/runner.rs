@@ -23,7 +23,9 @@ use claude_janitor::notify::message_for;
 use claude_janitor::package_caches::PackageCaches;
 use claude_janitor::report::format_report;
 use claude_janitor::runlog::{RunLog, RunRecord, STATUS_COMPLETED, STATUS_OVERLAPPING};
-use claude_janitor::runner::{Runner, ABOVE_FLOOR, CAP_REACHED, EXHAUSTED, FLOOR_REACHED};
+use claude_janitor::runner::{
+    floor_unreachable, Runner, ABOVE_FLOOR, CAP_REACHED, EXHAUSTED, FLOOR_REACHED,
+};
 
 const NOW: u64 = 1_800_000_000;
 const DAY: u64 = 24 * 3600;
@@ -344,6 +346,53 @@ fn path_actions_stop_at_the_cap() {
     assert!(!exists(&b));
     assert!(exists(&c));
     assert!(exists(&young));
+}
+
+#[test]
+fn an_item_bigger_than_the_cap_holds_up_nothing_and_still_warns() {
+    let mut w = World::new(gb(10.0));
+    let big = w.pip_file("http-v2/a/big", 256, 90);
+    let small = w.pip_file("http-v2/b/small", 64, 80);
+    w.config.per_run_cap_gb = (128 * 1024) as f64 / GB;
+    for (dry_run, small_one) in [(true, "dry-run"), (false, "freed")] {
+        let (rec, _) = w.run(dry_run);
+        assert_eq!(
+            outcomes(&rec)[2..],
+            [
+                ("big".into(), "skipped".into()),
+                ("small".into(), small_one.into())
+            ]
+        );
+        let skipped = &rec.actions[2];
+        assert_eq!(skipped.bytes, 0);
+        let why = skipped.detail.as_deref().unwrap();
+        assert!(why.contains("bigger than the whole"), "{why}");
+        assert_eq!(rec.stop_reason, "only items bigger than the cap left");
+        // No Run can ever take it, so the low-disk warning has to go out.
+        assert_eq!(floor_unreachable(&rec), !dry_run);
+    }
+    assert!(exists(&big));
+    assert!(!exists(&small));
+}
+
+#[test]
+fn an_item_too_big_for_the_rest_of_the_cap_goes_in_the_next_run() {
+    let mut w = World::new(gb(10.0));
+    let a = w.pip_file("http-v2/a/a", 64, 90);
+    let b = w.pip_file("http-v2/b/b", 128, 80);
+    let c = w.pip_file("wheels/c/c", 64, 70);
+    w.config.per_run_cap_gb = (160 * 1024) as f64 / GB;
+    let (rec, _) = w.run(false);
+    assert!(!exists(&a) && !exists(&c), "{:?}", outcomes(&rec));
+    assert!(exists(&b), "a and b together pass the cap");
+    let why = rec.actions[3].detail.as_deref().unwrap();
+    assert!(why.contains("left of this Run's cap"), "{why}");
+    // The next Run starts with a whole cap: nothing to warn about yet.
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+    assert!(!floor_unreachable(&rec));
+    let (rec, _) = w.run(false);
+    assert!(!exists(&b));
+    assert_eq!(rec.stop_reason, EXHAUSTED);
 }
 
 #[test]
