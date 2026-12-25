@@ -28,6 +28,7 @@ use crate::guard::{HOME_ALLOW_ROOTS, TARGET_ROOT};
 use crate::notify::{Notifier, TITLE};
 use crate::report::gb;
 use crate::runlog::RunRecord;
+use crate::runner::OVER_CAP;
 
 /// How many folders the notice lists.
 pub const TOP_N: usize = 10;
@@ -65,6 +66,10 @@ pub struct Notice {
     pub scanned_at: String,
     pub free: u64,
     pub floor: u64,
+    /// The first item left because it is bigger than the whole Per-run cap,
+    /// and why, for humans.
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub oversized: Option<String>,
     /// Largest first.
     pub dirs: Vec<DirSize>,
     /// Whether the notification went out.
@@ -299,8 +304,12 @@ pub fn message_for(notice: &Notice, home: &Path) -> String {
     } else {
         format!(" Largest: {}.", names.join(", "))
     };
+    let left = match &notice.oversized {
+        Some(item) => format!("but I can't clean {item}"),
+        None => "nothing left I may clean".into(),
+    };
     format!(
-        "⚠️ {} free, below the {} Floor, nothing left I may clean.{largest} See `claude-janitor report`.",
+        "⚠️ {} free, below the {} Floor, {left}.{largest} See `claude-janitor report`.",
         gb(notice.free),
         gb(notice.floor),
     )
@@ -321,11 +330,16 @@ pub fn notice_after_run(rec: &RunRecord, ctx: &NoticeCtx) -> io::Result<Option<N
     if matches!(ctx.store.load(), Ok(Some(n)) if n.date == date) {
         return Ok(None);
     }
+    let oversized = rec.actions.iter().find_map(|a| {
+        let why = a.detail.as_ref().filter(|d| d.contains(OVER_CAP))?;
+        Some(format!("{}: {why}", tilde(a.path.as_ref()?, ctx.home)))
+    });
     let mut notice = Notice {
         date,
         scanned_at: now.to_rfc3339_opts(SecondsFormat::Secs, false),
         free: rec.free_after.unwrap_or(0),
         floor: rec.floor,
+        oversized,
         dirs: Vec::new(),
         unreadable: 0,
         notified: false,

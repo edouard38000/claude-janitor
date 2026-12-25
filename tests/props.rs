@@ -1,5 +1,6 @@
 //! Property tests with Ephyra (#31) for the deletion safety core: the Guard (`src/guard.rs`),
-//! the In-use check's parsers (`src/in_use.rs`) and `parse_etime` (`src/package_caches.rs`).
+//! the In-use check's parsers (`src/in_use.rs`), `parse_etime` (`src/package_caches.rs`) and the
+//! Per-run cap (`src/runner.rs`).
 //!
 //! Every Guard property builds a generated home dir in a tempdir ([`tree`]): nothing touches
 //! the real home dir, and every symlink in it points inside the tempdir.
@@ -18,16 +19,24 @@
 //! ignored for a known bug, which fail until it is fixed.
 
 use std::collections::BTreeSet;
+use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use claude_janitor::clock::SystemClock;
+use claude_janitor::command::SystemRunner;
+use claude_janitor::config;
+use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::{Guard, Refusal};
 use claude_janitor::in_use::{is_uuid, overlaps, parse_who, slug_within, uuids_in, Who};
 use claude_janitor::launchd::{path_in, plist, AgentPaths};
 use claude_janitor::package_caches::parse_etime;
+use claude_janitor::runlog::RunLog;
+use claude_janitor::runner::{floor_unreachable, Runner};
 use ephyra::prelude::*;
 
+mod common;
 #[path = "props/text.rs"]
 mod text;
 #[path = "props/tree.rs"]
@@ -674,4 +683,89 @@ fn parse_etime_reads_what_ps_prints(input: (String, u64)) -> TestResult {
         Some(d) if d == Duration::from_secs(secs) => TestResult::Pass,
         got => TestResult::fail(format!("{s:?} read as {got:?}, not {secs}s")),
     }
+}
+
+// ---------------------------------------------------------------- the Per-run cap
+
+/// 10 GB free, whatever is freed: always below the 60 GB Floor.
+struct LowDisk;
+
+impl DiskProbe for LowDisk {
+    fn free_bytes(&self) -> io::Result<u64> {
+        Ok(10_000_000_000)
+    }
+}
+
+/// A cap of whole GBs and items of half GBs: some fill the cap exactly, some are bigger.
+fn cap_and_items(g: &mut Source) -> (u32, Vec<u64>) {
+    let items = (0..g.int(0usize..=8))
+        .map(|_| g.int(1u64..=60) * 500_000_000)
+        .collect();
+    (g.int(1u32..=20), items)
+}
+
+/// Property 5. A Run passes over the items bigger than its whole cap and takes the others in
+/// order, up to the first that doesn't fit what is left of the cap: that one and all after it wait
+/// for the next Run. So it never frees more than its cap. And it says that it can't reach the
+/// Floor exactly when it should: always when it could free nothing, never while a later Run could
+/// still take an item.
+#[ephyra::test(config = props(300), gen = cap_and_items)]
+fn a_run_takes_items_in_order_up_to_its_cap(input: (u32, Vec<u64>)) -> TestResult {
+    let (cap_gb, sizes) = input;
+    let tmp = tempfile::tempdir().unwrap();
+    let config = config::Config {
+        per_run_cap_gb: cap_gb.into(),
+        ..Default::default()
+    };
+    let rec = Runner {
+        config: &config,
+        probe: &LowDisk,
+        clock: &SystemClock,
+        guard: &Guard::builtin(tmp.path(), tmp.path(), tree::uid()),
+        commands: &SystemRunner,
+        in_use: &common::quiet_in_use(tmp.path().join("no-sessions")),
+        buckets: vec![Box::new(common::Items("items", sizes.clone()))],
+        log: &RunLog::new(tmp.path().join("runs.jsonl")),
+        lock_path: tmp.path().join("run.lock"),
+    }
+    .run(false)
+    .unwrap();
+
+    let cap = config.cap_bytes();
+    let freed: Vec<u64> = rec
+        .actions
+        .iter()
+        .filter(|a| a.outcome == "freed")
+        .map(|a| a.bytes)
+        .collect();
+    // What some Run can take, then how much of it, from the front, fits this Run's cap.
+    let takeable: Vec<u64> = sizes.iter().copied().filter(|s| *s <= cap).collect();
+    let mut total = 0;
+    let want: Vec<u64> = takeable
+        .iter()
+        .copied()
+        .take_while(|s| {
+            total += s;
+            total <= cap
+        })
+        .collect();
+    let waiting = &takeable[want.len()..];
+    let warns = floor_unreachable(&rec);
+    cover(takeable.len() < sizes.len(), "an item bigger than the cap");
+    cover(!waiting.is_empty(), "an item left for the next Run");
+    if rec.freed_total > cap {
+        return TestResult::fail(format!("freed {} with a cap of {cap}", rec.freed_total));
+    }
+    if freed != want {
+        return TestResult::fail(format!(
+            "freed {freed:?}, not {want:?}, with a cap of {cap}"
+        ));
+    }
+    if warns && !waiting.is_empty() {
+        return TestResult::fail(format!("warns with {waiting:?} left and a cap of {cap}"));
+    }
+    if rec.freed_total == 0 && !warns {
+        return TestResult::fail(format!("freed nothing and says only {}", rec.stop_reason));
+    }
+    TestResult::Pass
 }

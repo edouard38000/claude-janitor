@@ -140,6 +140,11 @@ pub fn format_unreachable(notice: &Notice, home: &Path) -> String {
     if notice.dirs.is_empty() {
         out.push_str("  (none found)\n");
     }
+    if let Some(item) = &notice.oversized {
+        out.push_str(&format!(
+            "  Can't clean {item}. Raise per_run_cap_gb in the config, or delete it by hand.\n"
+        ));
+    }
     if notice.unreadable > 0 {
         out.push_str(&format!(
             "  ({} folders could not be read and count as empty; the LaunchAgent may need Full Disk Access)\n",

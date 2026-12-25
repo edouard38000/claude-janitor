@@ -33,5 +33,5 @@ Said of a path that passes the **In-use check**.
 _Avoid_: unused, free, dead
 
 **Unreachable Floor**:
-The state where a **Run** ends below the **Floor** with nothing left it is allowed to clean; the space is held by files outside every **Bucket**.
+The state where a **Run** ends below the **Floor** with nothing left it is allowed to clean; the space is held by files outside every **Bucket**, or by items bigger than the **Per-run cap**.
 _Avoid_: stuck, full
