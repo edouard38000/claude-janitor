@@ -49,6 +49,7 @@
       <ul>
         <li><a href="#prerequisites">Prerequisites</a></li>
         <li><a href="#installation">Installation</a></li>
+        <li><a href="#updating">Updating</a></li>
       </ul>
     </li>
     <li>
@@ -128,10 +129,23 @@ The words it uses (Run, Floor, Per-run cap, Bucket, Idle, Guard) are defined in 
    ```sh
    ~/.cargo/bin/claude-janitor run --dry-run
    ```
+   With enough free space a real Run deletes nothing. The dry run says so, and still lists the most one Run would delete once the disk fills up.
 4. Run it hourly, from the installed copy (see [Running hourly](#running-hourly-install--uninstall))
    ```sh
    ~/.cargo/bin/claude-janitor install
    ```
+
+### Updating
+
+In the folder you cloned, get the new version, build it, and run `install` again so that the hourly job gets its new settings too:
+
+```sh
+git pull
+cargo install --path .
+~/.cargo/bin/claude-janitor install
+```
+
+`~/.cargo/bin/claude-janitor --version` shows the version and the commit it was built from, such as `claude-janitor 0.1.0 (f4a73cf)`. Compare that commit with the one `git log -1 --oneline` shows. A copy built from a downloaded archive, without git, shows only the version.
 
 <p align="right">(<a href="#readme-top">back to top</a>)</p>
 
@@ -146,18 +160,21 @@ The words it uses (Run, Floor, Per-run cap, Bucket, Idle, Guard) are defined in 
 cargo install --path .          # installs ~/.cargo/bin/claude-janitor
 claude-janitor run --dry-run    # log and list what a Run would do (size, reason), delete nothing
 claude-janitor run              # one Run (also the default with no subcommand)
-claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list
+claude-janitor report           # the last 10 Runs, one line each, then the last can't-free list and any missing tool
 claude-janitor report -n 50     # the last 50
 claude-janitor report --json    # the raw Run log lines (JSON Lines)
 claude-janitor install          # run hourly via launchd (see below)
 claude-janitor uninstall        # stop and remove the LaunchAgent
+claude-janitor --version        # the version and the commit it was built from
 ```
 
 `run` reads its config from `~/.config/claude-janitor/config.toml`, or from `--config <path>` (see [Config](#config)).
 
 ### Running hourly: install / uninstall
 
-`claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). Re-run `install` if that binary moves. launchd's PATH is minimal, so the plist sets `PATH=/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin` and `HOME`.
+`claude-janitor install` writes `~/Library/LaunchAgents/com.edouard.claude-janitor.plist` and loads it into `gui/<uid>` (`launchctl bootout` of any old copy, then `launchctl bootstrap`). The agent runs `<this binary> run` at load and every hour (StartInterval 3600) with ProcessType Background, LowPriorityIO and Nice 10; its stdout/stderr go to `~/Library/Logs/claude-janitor/launchd.{out,err}.log`. The program is the canonical path of the binary you ran `install` with, so install from the copy you keep (`cargo install --path .`, then `~/.cargo/bin/claude-janitor install`). Re-run `install` if that binary moves.
+
+launchd itself looks for programs only in the system's folders, so the plist sets `HOME` and a `PATH` (the list of folders to look in): Homebrew's folder on Apple silicon (`/opt/homebrew/bin`), the system's folders, Homebrew's on Intel (`/usr/local/bin`), `~/.local/bin`, where uv's own installer puts it, and any other folder where `install` finds `uv`, `npm` or `gh` on your terminal's `PATH` (nvm, for example, keeps npm in a folder of its own). If one of these tools is not found, `install` and `report` say so, with what you lose without it. A tool can also move later (nvm gives npm a new folder with each version of Node): run `install` again then.
 
 `claude-janitor uninstall` boots the agent out and removes the plist. Both commands are idempotent. Check it with `launchctl print gui/$(id -u)/com.edouard.claude-janitor`.
 
@@ -171,6 +188,8 @@ A Run:
 2. measures free space on the home volume (statvfs, space available to the user; purgeable space is not counted);
 3. at or above the Floor does nothing; below it, works through the enabled Buckets in order and stops once free space reaches the Floor or the Run has freed the Per-run cap. A file or folder too big for what is left of the cap also ends the Run, and gets its turn in the next one. Only what is bigger than the whole cap is skipped, with the reason in the Run log: delete it by hand or raise `per_run_cap_gb`;
 4. appends one JSON line to `~/Library/Logs/claude-janitor/runs.jsonl` (rotated to `runs.jsonl.1` at 5 MB) with free space before/after, bytes freed in total and per Bucket, and every action with its path or command, bytes, outcome (`freed`, `dry-run`, `skipped`, `failed`, `refused`) and, when the Bucket gives one, the reason it was eligible.
+
+A dry run (`--dry-run`) deletes nothing. At or above the Floor it still makes its plan, up to the Per-run cap, to show the most one Run would delete once free space falls below the Floor, and it says that a real Run would delete nothing right now.
 
 `run` exits 0 unless the config is invalid, the Run log can't be written or the disk probe fails.
 
@@ -209,7 +228,7 @@ A candidate is deleted when it is Idle by the In-use check (below) and either:
 
 Eligible dirs go oldest build first. Right before each deletion the eligibility and the In-use check run again, with a fresh process listing; the deletion goes through the Guard. Only `target/` is deleted: the janitor never removes a worktree, a branch or anything else in a checkout. If the process listing fails, nothing is deleted from this Bucket that Run.
 
-`run --dry-run` lists the `target/` dirs a Run would delete (eligible and Idle), each with size and reason; kept ones are not listed. Like any dry run it plans only below the Floor and stops listing once the projected free space reaches the Floor or the Per-run cap.
+`run --dry-run` lists the `target/` dirs a Run would delete (eligible and Idle), each with size and reason; kept ones are not listed. Like any dry run it plans no more than the Per-run cap and, below the Floor, stops once the projected free space reaches it.
 
 ### Model caches Bucket
 
@@ -274,7 +293,7 @@ model_max_age_days = 30          # Hugging Face revisions and torch checkpoints 
 # Optional: never delete under these, on top of the built-in denylist.
 # extra_deny = ["~/.cache/uv/keep-me"]
 
-[programs]                       # name or absolute path (launchd's PATH is minimal)
+[programs]                       # name (looked up in the folders `install` stored) or absolute path
 uv = "uv"
 npm = "npm"
 ```
@@ -291,8 +310,9 @@ GB means 10^9 bytes, as Finder counts.
 - [x] Core runner: Floor, Per-run cap, Run log, `report`, and the Package caches Bucket
 - [x] Hourly LaunchAgent (`install` / `uninstall`) and the freed-space notification
 - [x] Session scratch, Worktree targets and Model caches Buckets, the shared In-use check and the Unreachable Floor notice (spec [#7][issue-7], all of its tickets merged)
-- [ ] CI and the review loop ([#25][issue-25])
-- [ ] Claude Code setup: guarded `guard.rs`, `CLAUDE.md`, CI ([#6][issue-6])
+- [x] CI ([#25][issue-25])
+- [x] Claude Code setup: guarded `guard.rs`, `CLAUDE.md`, CI ([#6][issue-6])
+- [ ] A shorter scan for the Unreachable Floor notice: in a large home folder it can take many minutes, and the next hourly Run can't start while it runs
 
 See the [open issues][issues-url] for everything proposed (and known issues).
 

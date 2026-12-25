@@ -1,5 +1,6 @@
-//! Generators for the In-use check's parsers and `parse_etime`: cargo-queue `who` files, Claude
-//! project slugs, command lines with uuids in them, and `ps -o etime` strings.
+//! Generators for the In-use check's parsers, `parse_etime` and the LaunchAgent's plist:
+//! cargo-queue `who` files, Claude project slugs, command lines with uuids in them,
+//! `ps -o etime` strings, and text that XML has to escape.
 
 use std::path::PathBuf;
 
@@ -153,6 +154,31 @@ pub fn lines(g: &mut Source) -> (Vec<String>, Vec<String>) {
 fn noise(g: &mut Source) -> String {
     (0..g.int(0usize..=12))
         .map(|_| *g.pick(&['a', 'f', '0', '9', '-', ' ', '/', 'é', 'Z', 'ß']))
+        .collect()
+}
+
+// ---------------------------------------------------------------- the LaunchAgent's plist
+
+/// Text for the plist with what XML treats specially in it, and pieces of the plist itself.
+pub fn plist_text(g: &mut Source) -> String {
+    (0..g.int(0usize..=6))
+        .map(|_| {
+            *g.pick(&[
+                "/bin",
+                ":",
+                " ",
+                "é",
+                "&",
+                "<",
+                ">",
+                "\"",
+                "amp;",
+                "&lt;",
+                "&quot;",
+                "</string>",
+                "<key>PATH</key>",
+            ])
+        })
         .collect()
 }
 

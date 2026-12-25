@@ -3,8 +3,10 @@
 
 use std::path::Path;
 
-use crate::config::GB;
+use crate::command::find_program;
+use crate::config::{Config, GB, PACKAGE_CACHES, WORKTREE_TARGETS};
 use crate::runlog::RunRecord;
+use crate::runner::ABOVE_FLOOR;
 use crate::unreachable::{tilde, Notice};
 
 pub(crate) fn gb(bytes: u64) -> String {
@@ -30,6 +32,13 @@ pub fn format_report(lines: &[String]) -> String {
             }
         };
         let freed_verb = if r.dry_run { "would free" } else { "freed" };
+        // Dry runs of earlier versions planned nothing above the Floor.
+        let planned_above = r.stop_reason == ABOVE_FLOOR && !r.actions.is_empty();
+        let when = if planned_above {
+            " if below the Floor"
+        } else {
+            ""
+        };
         let per_bucket = if r.freed_by_bucket.is_empty() {
             String::new()
         } else {
@@ -51,7 +60,7 @@ pub fn format_report(lines: &[String]) -> String {
             String::new()
         };
         out.push_str(&format!(
-            "{}{}  {}  free {} -> {}  {} {}{}  ({}{})\n",
+            "{}{}  {}  free {} -> {}  {} {}{when}{}  ({}{})\n",
             r.started_at,
             if r.dry_run { " DRY-RUN" } else { "" },
             r.status,
@@ -63,6 +72,56 @@ pub fn format_report(lines: &[String]) -> String {
             r.stop_reason,
             failed,
         ));
+    }
+    out
+}
+
+/// What to say below a dry run's list when there is enough free space, so a
+/// real Run would delete nothing.
+pub fn above_floor_note(rec: &RunRecord) -> Option<String> {
+    (rec.dry_run && rec.stop_reason == ABOVE_FLOOR).then(|| {
+        format!(
+            "A real Run would delete nothing right now: there is enough free space ({}, at or above \
+             the Floor of {}). The list shows the most one Run would delete once free space falls \
+             below it.",
+            opt_gb(rec.free_before),
+            gb(rec.floor)
+        )
+    })
+}
+
+/// The programs the enabled Buckets need, and what is lost without each.
+pub fn tools(config: &Config) -> Vec<(&str, &'static str)> {
+    let mut tools = Vec::new();
+    if config.bucket_enabled(PACKAGE_CACHES) {
+        tools.push((config.programs.uv.as_str(), "uv's cache is not cleaned"));
+        tools.push((config.programs.npm.as_str(), "npm's cache is not cleaned"));
+    }
+    if config.bucket_enabled(WORKTREE_TARGETS) {
+        tools.push((
+            "gh",
+            "the `target/` folders of merged pull requests are cleaned later, by age only",
+        ));
+    }
+    tools
+}
+
+/// The [`tools`] that can't be found on `path`, and what to do about each.
+pub fn missing_tools(config: &Config, path: &str) -> String {
+    let mut out = String::new();
+    for (tool, lost) in tools(config) {
+        if find_program(tool, path).is_some() {
+            continue;
+        }
+        let fix = if tool.contains('/') {
+            "Correct its path under [programs] in the config.".to_string()
+        } else {
+            format!(
+                "If you use {tool}, run `claude-janitor install` in a terminal where `{tool}` \
+                 works: that stores its folder."
+            )
+        };
+        out.push_str(&format!("\n{tool} was not found, so {lost}. {fix}\n"));
     }
     out
 }

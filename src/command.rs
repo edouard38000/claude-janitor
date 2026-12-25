@@ -1,8 +1,11 @@
 //! Command seam: bucket commands (uv, npm) run through [`CommandRunner`], so
 //! tests use a fake and never touch real caches.
 
+use std::fs;
 use std::io::{self, Read};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
+use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -36,6 +39,20 @@ pub struct CmdOutput {
     pub timed_out: bool,
     /// The `abort_on_stderr` pattern that matched, if the command was aborted.
     pub aborted_on: Option<String>,
+}
+
+/// Where `program` is found on `path`, by the rule a command is started with:
+/// a name with a `/` in it is a path of its own.
+pub fn find_program(program: &str, path: &str) -> Option<PathBuf> {
+    let can_run = |p: &PathBuf| {
+        fs::metadata(p).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    };
+    if program.contains('/') {
+        return Some(PathBuf::from(program)).filter(can_run);
+    }
+    std::env::split_paths(path)
+        .map(|dir| dir.join(program))
+        .find(can_run)
 }
 
 pub trait CommandRunner {

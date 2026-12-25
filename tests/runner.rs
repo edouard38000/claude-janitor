@@ -484,6 +484,37 @@ fn dry_run_deletes_nothing_and_logs_the_plan() {
 }
 
 #[test]
+fn a_dry_run_above_the_floor_lists_what_one_run_could_free() {
+    let mut w = World::new(gb(100.0));
+    let a = w.pip_file("http-v2/a/a", 64, 90);
+    let b = w.pip_file("http-v2/b/b", 64, 80);
+    w.pip_file("wheels/c/c", 64, 70);
+    let size = fs::metadata(&a)
+        .map(|m| claude_janitor::guard::allocated(&m))
+        .unwrap();
+    // Room for two of the three files: the cap ends the list as it ends a Run.
+    w.config.per_run_cap_gb = (2 * size) as f64 / GB;
+    let (rec, calls) = w.run(true);
+    assert!(calls.is_empty(), "dry run ran commands: {calls:?}");
+    let planned: Vec<String> = outcomes(&rec)
+        .into_iter()
+        .filter(|(_, outcome)| outcome == "dry-run")
+        .map(|(what, _)| what)
+        .collect();
+    assert_eq!(planned, ["uv cache prune", "npm cache verify", "a", "b"]);
+    assert_eq!(rec.freed_total, 2 * size);
+    assert!(exists(&a) && exists(&b));
+    // A real Run would change nothing now, and the log and `report` say so.
+    assert_eq!(rec.stop_reason, ABOVE_FLOOR);
+    assert_eq!(rec.free_after, Some(gb(100.0)));
+    let text = format_report(&w.log.last_lines(1).unwrap());
+    assert!(
+        text.contains("free 100.0 GB -> 100.0 GB  would free 0.0 GB if below the Floor"),
+        "{text}"
+    );
+}
+
+#[test]
 fn an_overlapping_run_is_skipped_and_logged() {
     let w = World::new(gb(10.0));
     let old = w.pip_file("http-v2/a/old", 64, 90);

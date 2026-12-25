@@ -49,7 +49,7 @@ pub struct Config {
     /// Extra directories never to delete from (added to the denylist).
     pub extra_deny: Vec<PathBuf>,
     /// Programs the package-caches Bucket runs (name or absolute path;
-    /// launchd's PATH is minimal, so absolute paths may be needed there).
+    /// `install` stores the folders it finds them in for the hourly Runs).
     pub programs: Programs,
 }
 
