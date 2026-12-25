@@ -5,9 +5,10 @@
 //! order, stopping once free space reaches the Floor or the Run has freed the
 //! Per-run cap. A command action counts as one unit: if it takes the Run past
 //! the cap, no further action runs. A path action that would take the Run past
-//! the cap is skipped, with the reason logged, and the Run goes on with smaller
-//! ones. A failing action is logged and the Run continues. Every Run appends
-//! one record to the Run log.
+//! the cap is left to the next Run, and this one ends. Only one bigger than the
+//! whole cap, which no Run can take, is skipped, with the reason logged. A
+//! failing action is logged and the Run continues. Every Run appends one record
+//! to the Run log.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -39,6 +40,10 @@ pub const OVERLAPPING: &str = "another Run holds the lock";
 /// In an action's `detail` when its bytes are the change in free space around
 /// it: what other programs wrote or deleted meanwhile is in that figure too.
 pub const BY_FREE_SPACE: &str = "counted as the change in free space";
+
+/// In an action's `detail` when no Run can take it, because it or a file it
+/// links to is bigger than the whole Per-run cap.
+pub const OVER_CAP: &str = "is bigger than the whole";
 
 pub struct Runner<'a> {
     pub config: &'a Config,
@@ -138,9 +143,7 @@ impl Runner<'_> {
             now: self.clock.now(),
         };
         let mut stop = None;
-        // Path actions skipped because of the cap: whether a later Run, which
-        // starts with a whole one, can take any of them, or none ever can.
-        let mut fits_next_run = false;
+        // Whether a path action was skipped because no Run can ever take it.
         let mut oversized = false;
         'buckets: for bucket in &self.buckets {
             let name = bucket.name().to_string();
@@ -186,21 +189,19 @@ impl Runner<'_> {
                     reason: action.reason.clone(),
                 };
                 if let (ActionKind::Path(_), Some(est)) = (&action.kind, action.estimate) {
-                    let left = cap - rec.freed_total;
-                    if est > left {
-                        let why = if est > cap {
-                            oversized = true;
-                            format!("{} is bigger than the whole {} cap", gb(est), gb(cap))
-                        } else {
-                            fits_next_run = true;
-                            let left = gb(left);
-                            format!("{} is more than the {left} left of this Run's cap", gb(est))
-                        };
-                        let skipped = Outcome::Skipped(why);
-                        ar.outcome = skipped.label().into();
-                        ar.detail = skipped.detail();
+                    if est > cap {
+                        oversized = true;
+                        ar.outcome = "skipped".into();
+                        ar.detail = Some(format!("{} {OVER_CAP} {} cap", gb(est), gb(cap)));
                         rec.actions.push(ar);
                         continue;
+                    }
+                    if rec.freed_total.saturating_add(est) > cap {
+                        // It fits the next Run. Going on would first take what
+                        // costs more to get back, or run a command, whose size
+                        // nobody knows before.
+                        stop = Some(CAP_REACHED);
+                        break 'buckets;
                     }
                 }
 
@@ -261,7 +262,6 @@ impl Runner<'_> {
         rec.stop_reason = match stop {
             Some(s) => s.into(),
             None if free >= floor => FLOOR_REACHED.into(),
-            None if fits_next_run => CAP_REACHED.into(),
             None if oversized => ONLY_OVERSIZED.into(),
             None => EXHAUSTED.into(),
         };
