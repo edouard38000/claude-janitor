@@ -10,11 +10,12 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::command::{CmdOutput, CommandRunner, CommandSpec, SystemRunner};
+use crate::command::{find_program, CmdOutput, CommandRunner, CommandSpec, SystemRunner};
 
 pub const LABEL: &str = "com.edouard.claude-janitor";
-/// launchd's own PATH is minimal; uv and npm live in Homebrew.
-pub const AGENT_PATH: &str = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin";
+/// Where the Runs look for uv, npm and gh, since launchd's own PATH is
+/// minimal: Homebrew on Apple silicon, the system, Homebrew on Intel.
+const USUAL_PATH: &str = "/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin:/usr/local/bin";
 pub const START_INTERVAL_SECS: u32 = 3600;
 pub const NICE: i32 = 10;
 
@@ -37,12 +38,15 @@ impl Launchctl for SystemLaunchctl {
     }
 }
 
-/// Where the agent's files go, from the home dir.
+/// Where the agent's files go and where its Runs look for programs, from the
+/// home dir.
 #[derive(Debug, Clone)]
 pub struct AgentPaths {
     pub plist: PathBuf,
     pub logs: PathBuf,
     pub home: PathBuf,
+    /// The PATH of its Runs.
+    pub path: String,
 }
 
 impl AgentPaths {
@@ -51,6 +55,24 @@ impl AgentPaths {
             plist: home.join(format!("Library/LaunchAgents/{LABEL}.plist")),
             logs: home.join("Library/Logs/claude-janitor"),
             home: home.to_path_buf(),
+            // uv's own installer puts it in ~/.local/bin.
+            path: format!("{USUAL_PATH}:{}", home.join(".local/bin").display()),
+        }
+    }
+
+    /// Look last in the folders where `programs` are found on `path` now: nvm,
+    /// say, keeps npm in a folder of its own.
+    pub fn look_where_found(&mut self, programs: &[&str], path: &str) {
+        for program in programs {
+            let found = find_program(program, path);
+            let Some(dir) = found.as_deref().and_then(Path::parent) else {
+                continue;
+            };
+            let dir = dir.to_string_lossy();
+            let known = self.path.split(':').any(|d| d == dir);
+            if dir.starts_with('/') && !dir.contains(':') && !known {
+                self.path = format!("{}:{dir}", self.path);
+            }
         }
     }
 }
@@ -60,6 +82,13 @@ fn xml_escape(s: &str) -> String {
         .replace('<', "&lt;")
         .replace('>', "&gt;")
         .replace('"', "&quot;")
+}
+
+fn xml_unescape(s: &str) -> String {
+    s.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&amp;", "&")
 }
 
 fn string(p: &Path) -> String {
@@ -83,7 +112,7 @@ pub fn plist(program: &Path, paths: &AgentPaths) -> String {
 	<key>EnvironmentVariables</key>
 	<dict>
 		<key>PATH</key>
-		<string>{AGENT_PATH}</string>
+		<string>{path}</string>
 		<key>HOME</key>
 		{home}
 	</dict>
@@ -105,10 +134,19 @@ pub fn plist(program: &Path, paths: &AgentPaths) -> String {
 </plist>
 "#,
         program = string(program),
+        path = xml_escape(&paths.path),
         home = string(&paths.home),
         stdout = string(&paths.logs.join("launchd.out.log")),
         stderr = string(&paths.logs.join("launchd.err.log")),
     )
+}
+
+/// The PATH in an installed plist's text, as [`plist`] writes it.
+pub fn path_in(plist: &str) -> Option<String> {
+    let (_, rest) = plist.split_once("<key>PATH</key>")?;
+    let (_, rest) = rest.split_once("<string>")?;
+    let (path, _) = rest.split_once("</string>")?;
+    Some(xml_unescape(path))
 }
 
 fn service(uid: u32) -> String {

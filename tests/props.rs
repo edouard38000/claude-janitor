@@ -4,6 +4,8 @@
 //! Every Guard property builds a generated home dir in a tempdir ([`tree`]): nothing touches
 //! the real home dir, and every symlink in it points inside the tempdir.
 //!
+//! One property is not about deletion: the PATH in the LaunchAgent's plist (`src/launchd.rs`).
+//!
 //! The defaults below keep CI fast; CI runs them on a fixed `EPHYRA_SEED`, and
 //! `nightly-props.yml` on a new seed each night with more inputs. A longer local run:
 //! `EPHYRA_TESTS=2000 EPHYRA_BUDGET_MS=300000 cargo test --test props`.
@@ -22,6 +24,7 @@ use std::time::Duration;
 
 use claude_janitor::guard::{Guard, Refusal};
 use claude_janitor::in_use::{is_uuid, overlaps, parse_who, slug_within, uuids_in, Who};
+use claude_janitor::launchd::{path_in, plist, AgentPaths};
 use claude_janitor::package_caches::parse_etime;
 use ephyra::prelude::*;
 
@@ -609,6 +612,18 @@ fn uuids_in_finds_every_uuid(input: (Vec<String>, Vec<String>)) -> TestResult {
     }
     classify(uuids.is_empty(), "no uuid");
     TestResult::Pass
+}
+
+// ---------------------------------------------------------------- the LaunchAgent's plist
+
+/// `report` reads back the PATH that `install` wrote, whatever is in it or in the paths before it.
+#[ephyra::test(config = props(1000), gen = (text::plist_text, text::plist_text))]
+fn the_plist_gives_its_path_back(path: String, program: String) -> bool {
+    let mut paths = AgentPaths::from_home(Path::new("/Users/ed"));
+    paths.path = path.clone();
+    let text = plist(Path::new(&program), &paths);
+    classify(path.contains(['&', '<', '>', '"']), "escaped");
+    path_in(&text) == Some(path)
 }
 
 // ---------------------------------------------------------------- parse_etime

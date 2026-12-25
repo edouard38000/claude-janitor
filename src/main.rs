@@ -1,6 +1,7 @@
 //! CLI wiring only: real probe, clock, command runner and paths. All logic
 //! lives in the library and is tested there.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -20,7 +21,9 @@ use claude_janitor::launchd::{self, AgentPaths, SystemLaunchctl};
 use claude_janitor::model_caches::{ModelCaches, MountFlags};
 use claude_janitor::notify::{notify_run, Osascript};
 use claude_janitor::package_caches::{PackageCaches, UvFallback};
-use claude_janitor::report::{format_report, format_unreachable};
+use claude_janitor::report::{
+    above_floor_note, format_report, format_unreachable, missing_tools, tools,
+};
 use claude_janitor::runlog::{RunLog, STATUS_FAILED};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::SessionScratch;
@@ -31,7 +34,7 @@ use claude_janitor::worktree_targets::{GhPrLookup, WorktreeTargets};
 
 #[derive(Parser)]
 #[command(
-    version,
+    version = env!("JANITOR_VERSION"),
     about = "Frees disk space taken by regenerable files Claude sessions leave behind"
 )]
 struct Cli {
@@ -101,6 +104,11 @@ impl Paths {
     }
 }
 
+/// The PATH of the shell this was started from.
+fn shell_path() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(code) => code,
@@ -127,7 +135,11 @@ fn real_main() -> Result<ExitCode> {
             let program = std::env::current_exe()
                 .and_then(|p| p.canonicalize())
                 .context("finding this binary's path")?;
-            let agent = AgentPaths::from_home(&paths.home);
+            // The config the hourly Runs read, whatever `--config` says here.
+            let config = Config::load(&paths.config, &paths.home)?;
+            let mut agent = AgentPaths::from_home(&paths.home);
+            let programs: Vec<&str> = tools(&config).iter().map(|(name, _)| *name).collect();
+            agent.look_where_found(&programs, &shell_path());
             launchd::install(&program, uid, &agent, &SystemLaunchctl)?;
             println!(
                 "installed {} (runs {} run hourly); logs in {}",
@@ -135,6 +147,7 @@ fn real_main() -> Result<ExitCode> {
                 program.display(),
                 agent.logs.display()
             );
+            print!("{}", missing_tools(&config, &agent.path));
             Ok(ExitCode::SUCCESS)
         }
         Cmd::Uninstall => {
@@ -157,6 +170,17 @@ fn real_main() -> Result<ExitCode> {
                     Err(e) => {
                         eprintln!("claude-janitor: can't read {}: {e}", paths.notice.display())
                     }
+                }
+                // The hourly Runs look where the installed job says, not
+                // where this shell does.
+                let plist = AgentPaths::from_home(&paths.home).plist;
+                let path = fs::read_to_string(plist)
+                    .ok()
+                    .and_then(|p| launchd::path_in(&p))
+                    .unwrap_or_else(shell_path);
+                match Config::load(&paths.config, &paths.home) {
+                    Ok(config) => print!("{}", missing_tools(&config, &path)),
+                    Err(e) => eprintln!("claude-janitor: {e:#}"),
                 }
             }
             Ok(ExitCode::SUCCESS)
@@ -263,6 +287,9 @@ fn real_main() -> Result<ExitCode> {
                 if dry_run { "would free" } else { "freed" },
                 rec.freed_total as f64 / GB,
             );
+            if let Some(note) = above_floor_note(&rec) {
+                println!("{note}");
+            }
             // A notifier failure never fails the Run.
             if let Err(e) = notify_run(&rec, &Osascript) {
                 eprintln!("claude-janitor: notification failed: {e}");

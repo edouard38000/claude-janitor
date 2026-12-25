@@ -65,7 +65,9 @@ fn signed_delta(before: u64, after: u64) -> i64 {
 }
 
 impl Runner<'_> {
-    /// Do one Run, append it to the Run log, and return it.
+    /// Do one Run, append it to the Run log, and return it. At or above the
+    /// Floor a real Run does nothing; a dry run still plans, up to the cap, to
+    /// show what one Run could free.
     pub fn run(&self, dry_run: bool) -> Result<RunRecord> {
         let started = self.clock.now();
         let mut rec = RunRecord {
@@ -94,7 +96,14 @@ impl Runner<'_> {
         match self.probe.free_bytes() {
             Ok(free) => {
                 rec.free_before = Some(free);
-                self.clean(&mut rec, free, dry_run);
+                let above = free >= rec.floor;
+                if dry_run || !above {
+                    self.clean(&mut rec, free, dry_run);
+                }
+                if above {
+                    rec.stop_reason = ABOVE_FLOOR.into();
+                    rec.free_after = Some(free);
+                }
             }
             Err(e) => {
                 rec.status = STATUS_FAILED.into();
@@ -115,14 +124,13 @@ impl Runner<'_> {
     }
 
     fn clean(&self, rec: &mut RunRecord, free_before: u64, dry_run: bool) {
-        let floor = self.config.floor_bytes();
+        let floor = match self.config.floor_bytes() {
+            // Above the Floor, a dry run plans on to the cap.
+            floor if dry_run && free_before >= floor => u64::MAX,
+            floor => floor,
+        };
         let cap = self.config.cap_bytes();
         let mut free = free_before;
-        if free >= floor {
-            rec.stop_reason = ABOVE_FLOOR.into();
-            rec.free_after = Some(free);
-            return;
-        }
         let ctx = Ctx {
             config: self.config,
             guard: self.guard,

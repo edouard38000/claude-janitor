@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 
 use claude_janitor::command::CmdOutput;
@@ -71,6 +72,32 @@ fn plist_strings_are_xml_escaped() {
     let p = plist(Path::new("/opt/<x>/claude-janitor"), &paths);
     assert!(p.contains("<string>/opt/&lt;x&gt;/claude-janitor</string>"));
     assert!(p.contains("<string>/Users/a&amp;b</string>"));
+}
+
+#[test]
+fn the_runs_also_look_where_install_finds_a_tool() {
+    let tmp = tempfile::tempdir().unwrap();
+    // As nvm does it: npm and node share a folder of their own.
+    let nvm = tmp.path().join("nvm/v24.1.0/bin");
+    fs::create_dir_all(&nvm).unwrap();
+    for name in ["npm", "node"] {
+        fs::write(nvm.join(name), "").unwrap();
+        fs::set_permissions(nvm.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let look = |program: &str, path: &str| {
+        let mut paths = AgentPaths::from_home(Path::new("/Users/edouard"));
+        // The second tool adds no second copy, the missing one adds nothing.
+        paths.look_where_found(&[program, "node", "uv"], path);
+        paths.path
+    };
+    let nvm = nvm.to_str().unwrap();
+    let usual = AgentPaths::from_home(Path::new("/Users/edouard")).path;
+    assert_eq!(look("npm", nvm), format!("{usual}:{nvm}"));
+    // The config can name npm by its whole path. Its `node` is next to it.
+    let npm = format!("{nvm}/npm");
+    assert_eq!(look(&npm, ""), format!("{usual}:{nvm}"));
+    // The job starts in another folder, so a relative one is of no use to it.
+    assert_eq!(look("npm", &format!("{}{nvm}", "../".repeat(40))), usual);
 }
 
 /// A fake launchd for one user: a loaded flag and the calls it saw.
