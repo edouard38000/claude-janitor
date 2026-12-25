@@ -81,8 +81,9 @@ pub fn format_report(lines: &[String]) -> String {
 pub fn above_floor_note(rec: &RunRecord) -> Option<String> {
     (rec.dry_run && rec.stop_reason == ABOVE_FLOOR).then(|| {
         format!(
-            "A real Run would delete nothing right now: {} is free, at or above the Floor of {}. \
-             The list shows the most one Run would delete once free space falls below it.",
+            "A real Run would delete nothing right now: there is enough free space ({}, at or above \
+             the Floor of {}). The list shows the most one Run would delete once free space falls \
+             below it.",
             opt_gb(rec.free_before),
             gb(rec.floor)
         )
