@@ -240,6 +240,14 @@ fn lock_held_only_by_an_old_uvx_server_forces_the_prune() {
     assert_eq!(outcome, "freed", "{detail:?}");
     assert!(calls.iter().any(|c| c == FORCED), "{calls:?}");
     assert!(w.notes.0.borrow().is_empty());
+    // The Run log shows that it went past the lock, and whose lock it was.
+    let detail = detail.unwrap_or_default();
+    assert!(
+        detail.contains("forced past idle uvx holders")
+            && detail.contains("pid 4242")
+            && detail.contains(FORCED),
+        "{detail}"
+    );
 }
 
 #[test]
