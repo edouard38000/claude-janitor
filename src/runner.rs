@@ -5,8 +5,9 @@
 //! order, stopping once free space reaches the Floor or the Run has freed the
 //! Per-run cap. A command action counts as one unit: if it takes the Run past
 //! the cap, no further action runs. A path action that would take the Run past
-//! the cap is not applied and ends the Run. A failing action is logged and the
-//! Run continues. Every Run appends one record to the Run log.
+//! the cap is skipped, with the reason logged, and the Run goes on with smaller
+//! ones. A failing action is logged and the Run continues. Every Run appends
+//! one record to the Run log.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -23,6 +24,7 @@ use crate::disk::DiskProbe;
 use crate::guard::Guard;
 use crate::in_use::InUseCheck;
 use crate::lock::RunLock;
+use crate::report::gb;
 use crate::runlog::{
     ActionRecord, RunLog, RunRecord, STATUS_COMPLETED, STATUS_FAILED, STATUS_OVERLAPPING,
 };
@@ -31,6 +33,7 @@ pub const ABOVE_FLOOR: &str = "above floor";
 pub const FLOOR_REACHED: &str = "floor reached";
 pub const CAP_REACHED: &str = "cap reached";
 pub const EXHAUSTED: &str = "nothing left to clean";
+pub const ONLY_OVERSIZED: &str = "only items bigger than the cap left";
 pub const OVERLAPPING: &str = "another Run holds the lock";
 
 /// In an action's `detail` when its bytes are the change in free space around
@@ -56,7 +59,7 @@ pub struct Runner<'a> {
 pub fn floor_unreachable(rec: &RunRecord) -> bool {
     !rec.dry_run
         && rec.status == STATUS_COMPLETED
-        && rec.stop_reason == EXHAUSTED
+        && [EXHAUSTED, ONLY_OVERSIZED].contains(&rec.stop_reason.as_str())
         && rec.free_after.is_some_and(|f| f < rec.floor)
 }
 
@@ -135,6 +138,10 @@ impl Runner<'_> {
             now: self.clock.now(),
         };
         let mut stop = None;
+        // Path actions skipped because of the cap: whether a later Run, which
+        // starts with a whole one, can take any of them, or none ever can.
+        let mut fits_next_run = false;
+        let mut oversized = false;
         'buckets: for bucket in &self.buckets {
             let name = bucket.name().to_string();
             let plan = match bucket.plan(&ctx) {
@@ -167,12 +174,6 @@ impl Runner<'_> {
                     ActionKind::Command(spec) => ("command", Some(spec.display()), None),
                     ActionKind::Path(p) => ("path", None, Some(p.clone())),
                 };
-                if let (ActionKind::Path(_), Some(est)) = (&action.kind, action.estimate) {
-                    if rec.freed_total.saturating_add(est) > cap {
-                        stop = Some(CAP_REACHED);
-                        break 'buckets;
-                    }
-                }
                 let mut ar = ActionRecord {
                     bucket: name.clone(),
                     kind: kind.into(),
@@ -184,6 +185,24 @@ impl Runner<'_> {
                     detail: None,
                     reason: action.reason.clone(),
                 };
+                if let (ActionKind::Path(_), Some(est)) = (&action.kind, action.estimate) {
+                    let left = cap - rec.freed_total;
+                    if est > left {
+                        let why = if est > cap {
+                            oversized = true;
+                            format!("{} is bigger than the whole {} cap", gb(est), gb(cap))
+                        } else {
+                            fits_next_run = true;
+                            let left = gb(left);
+                            format!("{} is more than the {left} left of this Run's cap", gb(est))
+                        };
+                        let skipped = Outcome::Skipped(why);
+                        ar.outcome = skipped.label().into();
+                        ar.detail = skipped.detail();
+                        rec.actions.push(ar);
+                        continue;
+                    }
+                }
 
                 if dry_run {
                     // Nothing is applied: the plan is logged with path
@@ -242,6 +261,8 @@ impl Runner<'_> {
         rec.stop_reason = match stop {
             Some(s) => s.into(),
             None if free >= floor => FLOOR_REACHED.into(),
+            None if fits_next_run => CAP_REACHED.into(),
+            None if oversized => ONLY_OVERSIZED.into(),
             None => EXHAUSTED.into(),
         };
         rec.free_after = Some(if dry_run {

@@ -23,7 +23,8 @@ pub struct RunRecord {
     pub dry_run: bool,
     pub status: String,
     /// Why the Run stopped: "above floor", "floor reached", "cap reached",
-    /// "nothing left to clean", or an error.
+    /// "nothing left to clean", "only items bigger than the cap left", or an
+    /// error.
     pub stop_reason: String,
     pub floor: u64,
     pub cap: u64,
