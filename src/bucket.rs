@@ -45,6 +45,8 @@ pub struct Action {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Outcome {
     Freed,
+    /// Freed by going past another program's lock: how, and whose.
+    Forced(String),
     Skipped(String),
     Failed(String),
     Refused(String),
@@ -53,7 +55,7 @@ pub enum Outcome {
 impl Outcome {
     pub fn label(&self) -> &'static str {
         match self {
-            Outcome::Freed => "freed",
+            Outcome::Freed | Outcome::Forced(_) => "freed",
             Outcome::Skipped(_) => "skipped",
             Outcome::Failed(_) => "failed",
             Outcome::Refused(_) => "refused",
@@ -63,7 +65,9 @@ impl Outcome {
     pub fn detail(&self) -> Option<String> {
         match self {
             Outcome::Freed => None,
-            Outcome::Skipped(d) | Outcome::Failed(d) | Outcome::Refused(d) => Some(d.clone()),
+            Outcome::Forced(d) | Outcome::Skipped(d) | Outcome::Failed(d) | Outcome::Refused(d) => {
+                Some(d.clone())
+            }
         }
     }
 }

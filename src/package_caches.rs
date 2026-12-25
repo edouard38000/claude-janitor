@@ -420,15 +420,17 @@ impl PackageCaches {
                 let mut forced = spec.clone();
                 forced.args.push("--force".into());
                 forced.abort_on_stderr.clear();
+                // The log keeps the planned command, so say here what ran.
+                let past = format!("forced past idle uvx holders ({})", describe_all(hs));
                 let outcome = match command_outcome(&forced, ctx.commands.run(&forced)) {
-                    Outcome::Failed(d) => Outcome::Failed(format!(
-                        "forced past idle uvx holders ({}): {d}",
-                        describe_all(hs)
-                    )),
+                    Outcome::Freed => {
+                        Outcome::Forced(format!("{past} with `{}`", forced.display()))
+                    }
+                    Outcome::Failed(d) => Outcome::Failed(format!("{past}: {d}")),
                     o => o,
                 };
                 // A failed force pruned nothing: it counts toward the alert.
-                if outcome == Outcome::Freed {
+                if matches!(outcome, Outcome::Forced(_)) {
                     self.record_success(fb);
                 } else {
                     self.record_skip(fb, ctx, hs);
