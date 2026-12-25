@@ -17,8 +17,9 @@ use claude_janitor::clock::Clock;
 use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
-use claude_janitor::guard::Guard;
+use claude_janitor::guard::{allocated, Guard};
 use claude_janitor::lock::RunLock;
+use claude_janitor::notify::message_for;
 use claude_janitor::package_caches::PackageCaches;
 use claude_janitor::report::format_report;
 use claude_janitor::runlog::{RunLog, RunRecord, STATUS_COMPLETED, STATUS_OVERLAPPING};
@@ -51,15 +52,24 @@ impl DiskProbe for FakeProbe {
 enum Behaviour {
     Frees(u64),
     Exits(i32, &'static str),
-    InUse,
+    /// Finds its cache in use, while another program frees this much.
+    InUse(u64),
     NotFound,
     /// Killed at its timeout after freeing this much.
     TimesOutAfterFreeing(u64),
+    /// Removes a file, while another program frees this much.
+    Removes {
+        file: PathBuf,
+        others_free: u64,
+        killed: bool,
+    },
 }
 
 struct FakeCommands {
     disk: Disk,
     behaviour: HashMap<String, Behaviour>,
+    /// What `npm config get cache` prints; `None` makes it fail.
+    npm_cache: Option<PathBuf>,
     calls: RefCell<Vec<String>>,
 }
 
@@ -71,6 +81,18 @@ impl CommandRunner for FakeCommands {
             status: Some(0),
             ..Default::default()
         };
+        if spec.args == ["config", "get", "cache"] {
+            return Ok(match &self.npm_cache {
+                Some(dir) => CmdOutput {
+                    stdout: format!("{}\n", dir.display()),
+                    ..ok
+                },
+                None => CmdOutput {
+                    status: Some(1),
+                    ..ok
+                },
+            });
+        }
         match self
             .behaviour
             .get(&spec.program)
@@ -86,18 +108,34 @@ impl CommandRunner for FakeCommands {
                 stderr: err.into(),
                 ..Default::default()
             }),
-            Behaviour::InUse => Ok(CmdOutput {
-                status: None,
-                stderr: "Cache is currently in-use, waiting for other uv processes to finish or use `--force` to override".into(),
-                aborted_on: Some("in-use".into()),
-                ..Default::default()
-            }),
+            Behaviour::InUse(others_free) => {
+                self.disk.0.set(self.disk.0.get() + others_free);
+                Ok(CmdOutput {
+                    status: None,
+                    stderr: "Cache is currently in-use, waiting for other uv processes to finish or use `--force` to override".into(),
+                    aborted_on: Some("in-use".into()),
+                    ..Default::default()
+                })
+            }
             Behaviour::NotFound => Err(io::Error::new(io::ErrorKind::NotFound, "not found")),
             Behaviour::TimesOutAfterFreeing(n) => {
                 self.disk.0.set(self.disk.0.get() + n);
                 Ok(CmdOutput {
                     status: None,
                     timed_out: true,
+                    ..Default::default()
+                })
+            }
+            Behaviour::Removes {
+                file,
+                others_free,
+                killed,
+            } => {
+                fs::remove_file(file)?;
+                self.disk.0.set(self.disk.0.get() + others_free);
+                Ok(CmdOutput {
+                    status: (!killed).then_some(0),
+                    timed_out: killed,
                     ..Default::default()
                 })
             }
@@ -123,6 +161,7 @@ struct World {
     script: Vec<u64>,
     config: Config,
     behaviour: HashMap<String, Behaviour>,
+    npm_cache: Option<PathBuf>,
 }
 
 fn gb(n: f64) -> u64 {
@@ -152,6 +191,7 @@ impl World {
             script: Vec::new(),
             config: Config::default(),
             behaviour: HashMap::new(),
+            npm_cache: None,
         }
     }
 
@@ -182,6 +222,7 @@ impl World {
         let commands = FakeCommands {
             disk: self.disk.clone(),
             behaviour: self.behaviour.clone(),
+            npm_cache: self.npm_cache.clone(),
             calls: RefCell::new(Vec::new()),
         };
         let in_use = common::quiet_in_use(self.home.join("no-sessions"));
@@ -417,11 +458,69 @@ fn a_failing_command_is_logged_and_the_run_continues() {
 #[test]
 fn uv_cache_in_use_is_skipped() {
     let mut w = World::new(gb(10.0));
-    w.behaviour.insert("uv".into(), Behaviour::InUse);
+    // Another program frees 3 GB while uv waits: that is not uv's doing.
+    w.behaviour.insert("uv".into(), Behaviour::InUse(gb(3.0)));
     let (rec, calls) = w.run(false);
     assert_eq!(calls, vec!["uv cache prune", "npm cache verify"]);
     assert_eq!(rec.actions[0].outcome, "skipped");
     assert_eq!(rec.actions[0].bytes, 0);
+    assert_eq!(rec.actions[0].free_delta, Some(gb(3.0) as i64));
+    assert_eq!(rec.freed_total, 0);
+    assert_eq!(message_for(&rec), None, "nothing was freed to notify about");
+}
+
+/// An npm cache with 256 KiB of garbage and 64 KiB still wanted; returns the
+/// garbage file and its size on disk.
+fn npm_garbage(w: &mut World) -> (PathBuf, u64) {
+    let content = w.home.join(".npm/_cacache/content-v2/sha512/ab");
+    fs::create_dir_all(&content).unwrap();
+    fs::write(content.join("wanted"), vec![9u8; 64 * 1024]).unwrap();
+    let garbage = content.join("garbage");
+    fs::write(&garbage, vec![9u8; 256 * 1024]).unwrap();
+    w.npm_cache = Some(w.home.join(".npm"));
+    let size = allocated(&fs::metadata(&garbage).unwrap());
+    (garbage, size)
+}
+
+#[test]
+fn npm_is_counted_by_what_its_own_folder_lost() {
+    // Killed at its timeout or not, whatever free space did meanwhile.
+    for killed in [false, true] {
+        let mut w = World::new(gb(10.0));
+        let (file, size) = npm_garbage(&mut w);
+        w.behaviour.insert(
+            "npm".into(),
+            Behaviour::Removes {
+                file,
+                others_free: gb(3.0),
+                killed,
+            },
+        );
+        let (rec, _) = w.run(false);
+        let npm = &rec.actions[1];
+        assert_eq!(npm.command.as_deref(), Some("npm cache verify"));
+        assert_eq!(npm.outcome, if killed { "failed" } else { "freed" });
+        assert_eq!(npm.bytes, size);
+        assert_eq!(npm.free_delta, Some(gb(3.0) as i64));
+        assert_eq!(rec.freed_total, size);
+    }
+}
+
+#[test]
+fn a_command_counted_by_free_space_says_so() {
+    let mut w = World::new(gb(10.0));
+    w.behaviour.insert("uv".into(), Behaviour::Frees(gb(2.0)));
+    // npm doesn't say where its cache is, so it can't be measured.
+    w.behaviour.insert("npm".into(), Behaviour::Frees(gb(1.0)));
+    let (rec, _) = w.run(false);
+    for (action, bytes) in rec.actions.iter().zip([gb(2.0), gb(1.0)]) {
+        assert_eq!(action.outcome, "freed");
+        assert_eq!(action.bytes, bytes);
+        assert_eq!(
+            action.detail.as_deref(),
+            Some("counted as the change in free space")
+        );
+    }
 }
 
 #[test]

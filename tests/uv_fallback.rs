@@ -2,6 +2,7 @@
 //! the CommandRunner, a fake notifier, and temp-dir state. uv is never run.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -18,14 +19,21 @@ use claude_janitor::guard::Guard;
 use claude_janitor::notify::Notifier;
 use claude_janitor::package_caches::{PackageCaches, UvFallback, UvSkipState, LSOF, PS};
 use claude_janitor::runlog::{RunLog, RunRecord};
-use claude_janitor::runner::Runner;
+use claude_janitor::runner::{Runner, CAP_REACHED};
 
 const UV_LOCK_HOLDER: u32 = 4242;
 
-struct Probe;
+/// Free space in GB: each reading takes the next one, the last one repeats.
+struct Probe(RefCell<VecDeque<f64>>);
 impl DiskProbe for Probe {
     fn free_bytes(&self) -> io::Result<u64> {
-        Ok((10.0 * GB) as u64)
+        let mut q = self.0.borrow_mut();
+        let gb = if q.len() > 1 {
+            q.pop_front().unwrap()
+        } else {
+            q[0]
+        };
+        Ok((gb * GB) as u64)
     }
 }
 
@@ -43,6 +51,8 @@ struct FakeCommands {
     force_fails: bool,
     /// The plain prune is in use only on its first call.
     in_use_once: bool,
+    /// The plain prune's second call is killed at its timeout.
+    retry_killed: bool,
     lsof_out: Option<String>,
     ps_out: String,
     calls: RefCell<Vec<String>>,
@@ -73,7 +83,11 @@ impl CommandRunner for FakeCommands {
             "uv" if self.in_use_once
                 && self.calls.borrow().iter().filter(|c| *c == "uv cache prune").count() > 1 =>
             {
-                ok("")
+                Ok(CmdOutput {
+                    status: (!self.retry_killed).then_some(0),
+                    timed_out: self.retry_killed,
+                    ..Default::default()
+                })
             }
             "uv" => Ok(CmdOutput {
                 status: None,
@@ -105,6 +119,8 @@ struct World {
     base: PathBuf,
     config: Config,
     notes: Notes,
+    /// The probe's readings, in GB.
+    free: Vec<f64>,
 }
 
 impl World {
@@ -120,6 +136,7 @@ impl World {
             base,
             config,
             notes: Notes::default(),
+            free: vec![10.0],
         }
     }
 
@@ -127,12 +144,16 @@ impl World {
         self.base.join("logs/uv-skips.json")
     }
 
+    fn log(&self) -> RunLog {
+        RunLog::new(self.base.join("logs/runs.jsonl"))
+    }
+
     /// One real Run with these fake commands; returns the uv action's
     /// (outcome, detail) and the commands run.
     fn run(&self, cmds: FakeCommands) -> (String, Option<String>, Vec<String>) {
         let home = self.base.join("home");
         let guard = Guard::builtin(&home, &self.base.join("tmp"), 501);
-        let log = RunLog::new(self.base.join("logs/runs.jsonl"));
+        let log = self.log();
         let bucket =
             PackageCaches::new(home.join("Library/Caches/pip")).with_uv_fallback(UvFallback {
                 lock: home.join(".cache/uv/.lock"),
@@ -141,9 +162,10 @@ impl World {
             });
         let buckets: Vec<Box<dyn Bucket>> = vec![Box::new(bucket)];
         let in_use = common::quiet_in_use(self.base.join("tmp/claude-501"));
+        let probe = Probe(RefCell::new(self.free.iter().copied().collect()));
         let runner = Runner {
             config: &self.config,
-            probe: &Probe,
+            probe: &probe,
             clock: &FakeClock,
             guard: &guard,
             commands: &cmds,
@@ -179,6 +201,7 @@ fn in_use(lsof: &str, ps_out: String) -> FakeCommands {
         plain_prune_free: false,
         force_fails: false,
         in_use_once: false,
+        retry_killed: false,
         lsof_out: Some(lsof.into()),
         ps_out,
         calls: RefCell::default(),
@@ -246,6 +269,26 @@ fn a_lock_released_before_lookup_retries_the_plain_prune() {
     assert_eq!(outcome, "freed");
     assert!(!calls.iter().any(|c| c == FORCED), "{calls:?}");
     assert_eq!(UvSkipState::load(&w.state()).skipped_runs, 0);
+}
+
+#[test]
+fn a_retry_killed_at_its_timeout_counts_what_it_freed() {
+    // Free space goes from 10 to 40 GB around the uv action.
+    let mut w = World::new();
+    w.free = vec![10.0, 10.0, 40.0];
+    let (outcome, detail, _) = w.run(FakeCommands {
+        in_use_once: true,
+        retry_killed: true,
+        ..in_use("", old_uvx_table())
+    });
+    // It ran, so it is no skip, which would count nothing toward the cap.
+    assert_eq!(outcome, "failed");
+    assert!(detail.unwrap().contains("timed out"));
+    let line = w.log().last_lines(1).unwrap().remove(0);
+    let rec: RunRecord = serde_json::from_str(&line).unwrap();
+    assert_eq!(rec.freed_total, (30.0 * GB) as u64);
+    assert_eq!(rec.stop_reason, CAP_REACHED);
+    assert_eq!(UvSkipState::load(&w.state()).skipped_runs, 1);
 }
 
 #[test]
@@ -338,6 +381,7 @@ fn three_skipped_runs_notify_once_and_a_prune_resets_the_count() {
         plain_prune_free: true,
         force_fails: false,
         in_use_once: false,
+        retry_killed: false,
         lsof_out: None,
         ps_out: String::new(),
         calls: RefCell::default(),

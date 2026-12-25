@@ -1,6 +1,6 @@
 //! Run lock: a non-blocking exclusive flock on a lock file, so two Runs never
-//! overlap. The lock is released when the returned guard is dropped (or the
-//! process exits), even while a child process still holds a copy of the file.
+//! overlap. The lock is released when the returned guard is dropped, even while
+//! a child process still holds a copy of the file (or when the process exits).
 
 use std::fs::{self, File, OpenOptions};
 use std::io;
