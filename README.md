@@ -211,7 +211,9 @@ A command counts as one unit: if it takes the Run past the Per-run cap, the Run 
 
 ### Session scratch Bucket
 
-Claude Code keeps one scratch folder per session at `/private/tmp/claude-<uid>/<project-slug>/<session-uuid>/` (the slug is the session's cwd with `/` turned into `-`). Only `<project-slug>/<uuid>` directories whose name is a uuid are candidates; the scratch root, the project-slug dirs and anything else are never deleted, and symlinked slugs or session entries are skipped.
+Claude Code keeps two scratch folders per session under `/private/tmp/claude-<uid>/`: `<project-slug>/<session-uuid>/` (the slug is the session's cwd with `/` turned into `-`) and, since December 2026, `s/<number>/` for its scratchpad. The number is 12 digits made from the uuid: the first 8 bytes of its SHA-256, modulo 10^12. Only directories with such a name in such a place are candidates; the scratch root, `s`, the project-slug dirs and anything else are never deleted, and symlinked slugs or session entries are skipped.
+
+How the number is made is read off real folders, not documented. So numbered folders are deleted only while at least one of them belongs to a live session, which shows that the numbers still say whose folder it is.
 
 A session folder is deleted only if it is Idle by the In-use check (below) and nothing inside, the folder itself included, was modified in the last 48 hours (newest mtime in the tree, symlinks never followed).
 
@@ -250,7 +252,7 @@ A revision is kept while any part of it is in use by the In-use check: its snaps
 
 One check, shared by every Bucket, decides whether a path is **Idle**. A path is Idle only if all of these hold:
 
-1. no live Claude session holds it or works in it. A session is live when its uuid appears in a running process's full command line (`ps -axww -o pid=,command=`): a live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts. The path is in use if it is, holds or sits inside that session's scratch folder, or if it holds or sits inside the folder the session works in (read from the folder's project slug, matching conservatively);
+1. no live Claude session holds it or works in it. A session is live when its uuid appears in a running process's full command line (`ps -axww -o pid=,command=`): a live Claude Code session runs as `…/MacOS/claude … --resume=<uuid>` (or `--resume <uuid>`, `--session-id <uuid>`), and its `disclaimer` wrapper carries the same args; any occurrence of the uuid counts. The Claude app starts sessions with `--args-from-env`, without the uuid, so the file Claude Code keeps for each running process, `~/.claude/sessions/<pid>.json`, counts as part of that process's command line. The path is in use if it is, holds or sits inside one of that session's scratch folders, or if it holds or sits inside the folder the session works in (read from the folder's project slug, matching conservatively);
 2. no process's working directory is inside it (sysinfo);
 3. no cargo-queue slot holder or waiter builds in it or in a folder holding it. Holders are read from `~/.cache/cargo-queue/slot-<n>.lock.who` (`pid <pid> since <date> in <cwd>: cargo <args>`), counted only while that pid runs; waiters are the `perl …/cargo <args>` processes still running the queue script, with their working directory. A build's folders are its working directory plus any `--manifest-path` folder, `--target-dir` and `-C`;
 4. no process has a file open under it (`lsof -nP +D <dir>`, or `lsof -nP -- <file>` for a single file; any lsof error or warning counts as "in use").

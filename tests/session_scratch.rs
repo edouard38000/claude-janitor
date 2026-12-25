@@ -15,7 +15,9 @@ use claude_janitor::command::{CmdOutput, CommandRunner, CommandSpec};
 use claude_janitor::config::{Config, GB};
 use claude_janitor::disk::DiskProbe;
 use claude_janitor::guard::Guard;
-use claude_janitor::in_use::{CargoQueue, InUseCheck, Proc, Processes, QueueWorker};
+use claude_janitor::in_use::{
+    session_number, CargoQueue, InUseCheck, Proc, Processes, QueueWorker,
+};
 use claude_janitor::runlog::{RunLog, RunRecord};
 use claude_janitor::runner::Runner;
 use claude_janitor::session_scratch::{OpenFiles, ProcessTable, SessionScratch};
@@ -231,6 +233,38 @@ fn a_session_in_a_running_process_argv_is_kept() {
         exists(&w.root.join("-Users-edouard-code-other")),
         "slug dir kept"
     );
+}
+
+/// `s/<number>/` with a scratchpad, 100 hours old.
+fn numbered(w: &World, uuid: &str) -> PathBuf {
+    w.session("s", &session_number(uuid), 100)
+}
+
+#[test]
+fn numbered_folders_go_too_except_a_live_sessions() {
+    let w = World::new();
+    let (live, ended) = (numbered(&w, A), numbered(&w, B));
+    // Not a number, and a number outside `s`.
+    let other = w.session("s", "scratch", 100);
+    let elsewhere = w.session(SLUG, &session_number(C), 100);
+    let procs = FakeProcs::new(vec![Some(vec![&format!(
+        "7 claude {{\"sessionId\":\"{A}\"}}"
+    )])]);
+    let rec = w.run(&procs, &FakeOpen::default(), false);
+    assert_eq!(outcomes(&rec), pairs(&[(&session_number(B), "freed")]));
+    assert!(exists(&live) && !exists(&ended) && exists(&other) && exists(&elsewhere));
+}
+
+#[test]
+fn numbered_folders_stay_while_no_live_session_has_one() {
+    let w = World::new();
+    let ended = numbered(&w, B);
+    w.session(SLUG, C, 100);
+    // A is live but has no folder: the numbers may be made in another way now.
+    let procs = FakeProcs::new(vec![Some(vec![&format!("7 claude --resume {A}")])]);
+    let rec = w.run(&procs, &FakeOpen::default(), false);
+    assert_eq!(outcomes(&rec), pairs(&[(C, "freed")]));
+    assert!(exists(&ended));
 }
 
 #[test]

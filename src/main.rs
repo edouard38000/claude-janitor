@@ -197,7 +197,9 @@ fn real_main() -> Result<ExitCode> {
                 dir: paths.cargo_queue.clone(),
             };
             let in_use = InUseCheck {
-                procs: &PsTable,
+                procs: &PsTable {
+                    sessions: paths.home.join(".claude/sessions"),
+                },
                 open_files: &Lsof,
                 processes: &SysProcesses,
                 cargo_queue: &cargo_queue,

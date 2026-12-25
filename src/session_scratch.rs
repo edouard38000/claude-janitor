@@ -1,11 +1,17 @@
 //! The Session scratch Bucket: scratch folders of Claude sessions that ended.
 //!
-//! Claude Code keeps a scratch folder per session at
-//! `/private/tmp/claude-<uid>/<project-slug>/<session-uuid>/` (the slug is the
-//! session's cwd with `/` turned into `-`). Only `<project-slug>/<uuid>`
-//! directories whose name is a uuid are ever candidates; the scratch root and
-//! the project-slug directories themselves are never deleted, and a slug or
-//! session entry that is a symlink is skipped.
+//! Claude Code keeps two scratch folders per session under
+//! `/private/tmp/claude-<uid>/`: `<project-slug>/<session-uuid>/` (the slug is
+//! the session's cwd with `/` turned into `-`) and, since 2026-12-04,
+//! `s/<number>/` for its scratchpad, 12 digits made from the uuid
+//! ([`session_number`](crate::in_use::session_number)). Only directories with
+//! such a name are ever candidates; the scratch root, `s` and the project-slug
+//! directories themselves are never deleted, and a slug or session entry that
+//! is a symlink is skipped.
+//!
+//! How the number is made is not documented, so numbered folders are candidates
+//! only while at least one of them belongs to a live session: that shows the
+//! numbers still say whose folder it is.
 //!
 //! A session folder is deleted only if it is Idle by the shared In-use check
 //! ([`crate::in_use`]: no live session in its uuid, no process working or
@@ -28,8 +34,11 @@ use anyhow::Context;
 use crate::bucket::{Action, ActionKind, Bucket, Ctx, Freed, Outcome};
 use crate::config::SESSION_SCRATCH;
 use crate::guard::RemoveError;
-use crate::in_use::{is_uuid, InUseScan};
+use crate::in_use::{is_session_number, is_uuid, InUseScan};
 pub use crate::in_use::{OpenFiles, ProcessTable};
+
+/// The folder that holds the numbered session folders.
+const NUMBERED: &str = "s";
 
 /// A session folder must have been idle this long to be deleted.
 pub const MIN_IDLE: Duration = Duration::from_secs(48 * 3600);
@@ -59,7 +68,8 @@ struct Candidate {
 }
 
 impl SessionScratch {
-    /// Every `<slug>/<uuid>` directory under the root (no symlinks).
+    /// Every `<slug>/<uuid>` and `s/<number>` directory under the root (no
+    /// symlinks).
     fn session_dirs(&self) -> io::Result<Vec<(String, PathBuf)>> {
         let mut found = Vec::new();
         match fs::symlink_metadata(&self.root) {
@@ -74,12 +84,17 @@ impl SessionScratch {
             if !slug.file_type()?.is_dir() {
                 continue;
             }
+            let is_session = if slug.file_name() == NUMBERED {
+                is_session_number
+            } else {
+                is_uuid
+            };
             let Ok(sessions) = fs::read_dir(slug.path()) else {
                 continue;
             };
             for s in sessions.flatten() {
                 let name = s.file_name().to_string_lossy().into_owned();
-                if is_uuid(&name) && s.file_type().is_ok_and(|t| t.is_dir()) {
+                if is_session(&name) && s.file_type().is_ok_and(|t| t.is_dir()) {
                     found.push((name.to_ascii_lowercase(), s.path()));
                 }
             }
@@ -89,6 +104,13 @@ impl SessionScratch {
 
     /// `None` if the folder may go; otherwise why it is kept.
     fn keep_reason(&self, dir: &Path, scan: &InUseScan, now: SystemTime) -> Option<String> {
+        let numbered = self.root.join(NUMBERED);
+        let live = |n: &String| numbered.join(n).is_dir();
+        if dir.starts_with(&numbered) && !scan.live_numbers.iter().any(live) {
+            return Some(
+                "no live session has a numbered folder, so whose it is can't be told".into(),
+            );
+        }
         let cutoff = now.checked_sub(MIN_IDLE).unwrap_or(SystemTime::UNIX_EPOCH);
         match newest_mtime(dir) {
             Ok(t) if t < cutoff => {}
@@ -154,11 +176,11 @@ impl Bucket for SessionScratch {
             bytes: Some(0),
             outcome: Outcome::Skipped(why),
         };
-        let uuid = path
+        let name = path
             .file_name()
             .map(|n| n.to_string_lossy().to_ascii_lowercase())
             .unwrap_or_default();
-        if !is_uuid(&uuid) {
+        if !is_uuid(&name) && !is_session_number(&name) {
             return skipped("not a session folder".into());
         }
         // Check again: the plan may be minutes old.
